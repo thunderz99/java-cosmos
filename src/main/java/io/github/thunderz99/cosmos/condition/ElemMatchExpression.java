@@ -77,15 +77,16 @@ public class ElemMatchExpression implements Expression {
 
         // Combine all sub-condition texts with " AND " to form the WHERE clause for the array elements.
         var combinedCondText = String.join(" AND ", subCondTexts);
+        // A find projection uses the original element filter even when NOT wraps the document predicate.
+        // Only filters on source documents can be reused for that projection.
+        if (joinPaths == null || ("c".equals(selectAlias) && !condition.returnAllSubArray)) {
+            condition.saveOriginJoinCondition(combinedCondText, selectAlias);
+        }
         if (joinPaths != null) {
             var queryText = Condition.bindJoinedQueryText(combinedCondText, paramIndex, selectAlias, joinPaths);
             return new CosmosSqlQuerySpec(queryText, params);
         }
 
-        // Save the original join condition for potential later use (e.g., in nested queries).
-        condition.saveOriginJoinCondition(combinedCondText, selectAlias);
-
-        // Generate the final query text using the parent condition's utility method,
         var queryText = condition.toJoinQueryText(arrayField, combinedCondText, paramIndex, selectAlias);
         return new CosmosSqlQuerySpec(queryText, params);
     }

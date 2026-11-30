@@ -857,6 +857,27 @@ class ConditionTest {
     }
 
     @Test
+    void aggregate_array_membership_should_join_the_parent_of_a_nested_array() {
+        var values = List.of(2, 3);
+        for (var operator : List.of(SubQueryExpression.ARRAY_CONTAINS_ANY, SubQueryExpression.ARRAY_CONTAINS_ALL)) {
+            var membership = Condition.filter("rooms.no " + operator, values);
+            var after = Condition.filter(SubConditionType.AND, List.of(membership)).join(Set.of("rooms"));
+            var spec = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("rooms").conditionAfterAggregate(after));
+
+            assertThat(spec.getQueryText()).as(operator)
+                    .contains("FROM j1 IN agg[\"rooms\"] WHERE", "FROM x IN j1[\"no\"] WHERE")
+                    .doesNotContain("FROM x IN agg[\"rooms\"][\"no\"]");
+            if (SubQueryExpression.ARRAY_CONTAINS_ANY.equals(operator)) {
+                assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_rooms__no", values));
+            } else {
+                assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_rooms__no__0", 2),
+                        new CosmosSqlParameter("@param000_rooms__no__1", 3));
+            }
+        }
+    }
+
+    @Test
     void aggregate_shorthand_or_should_join_only_the_array_branch() {
         var after = Condition.filter("tags.rank OR tagsCount >", 1).join(Set.of("tags"));
         var spec = Condition.filter().toQuerySpecForAggregate(
@@ -935,9 +956,45 @@ class ConditionTest {
     }
 
     @Test
+    void negated_elem_match_and_array_membership_should_bind_each_array() {
+        var values = List.of(2, 3);
+        for (var operator : List.of(SubQueryExpression.ARRAY_CONTAINS_ANY, SubQueryExpression.ARRAY_CONTAINS_ALL)) {
+            var condition = Condition.filter(SubConditionType.ELEM_MATCH, Map.of("tags.name", "Java"),
+                    "rooms.no " + operator, values).join(Set.of("tags", "rooms")).not();
+            var parameters = new ArrayList<>(List.of(new CosmosSqlParameter("@param000_tags__name", "Java")));
+            if (SubQueryExpression.ARRAY_CONTAINS_ANY.equals(operator)) {
+                parameters.add(new CosmosSqlParameter("@param001_rooms__no", values));
+            } else {
+                parameters.add(new CosmosSqlParameter("@param001_rooms__no__0", 2));
+                parameters.add(new CosmosSqlParameter("@param001_rooms__no__1", 3));
+            }
+
+            assertNegatedJoinInAllQueryScopes(condition,
+                    "NOT\\(.*FROM j1 IN \\$alias\\[\"tags\"\\].* AND EXISTS\\( SELECT VALUE j2 FROM j2 IN "
+                            + "\\$alias\\[\"rooms\"\\] WHERE .*FROM x IN j2\\[\"no\"\\]",
+                    parameters, "tags", "rooms");
+        }
+    }
+
+    @Test
+    void nested_negation_should_count_array_membership_on_a_separate_join_path() {
+        var values = List.of(2, 3);
+        var condition = Condition.filter(SubConditionType.NOT, List.of(Condition.filter("tags.name", "Java"),
+                        Condition.filter("rooms.no ARRAY_CONTAINS_ANY", values)))
+                .join(Set.of("tags", "rooms"));
+
+        assertNegatedJoinInAllQueryScopes(condition,
+                "NOT\\(.*FROM j1 IN \\$alias\\[\"tags\"\\].* AND EXISTS\\( SELECT VALUE j2 FROM j2 IN "
+                        + "\\$alias\\[\"rooms\"\\] WHERE .*FROM x IN j2\\[\"no\"\\]",
+                List.of(new CosmosSqlParameter("@param000_tags__name", "Java"),
+                        new CosmosSqlParameter("@param001_rooms__no", values)), "tags", "rooms");
+    }
+
+    @Test
     void single_join_negation_should_keep_element_semantics_with_an_unused_join() {
         var tag = Condition.filter("tags.name", "Java");
-        for (var operands : List.of(List.of(tag), List.of(tag, Condition.filter("categories.name", List.of())))) {
+        for (var operands : List.of(List.of(tag), List.of(tag, Condition.filter("categories.name", List.of())),
+                List.of(tag, Condition.filter("categories.codes ARRAY_CONTAINS_ALL", List.of())))) {
             var condition = Condition.filter(SubConditionType.NOT, operands)
                     .join(new LinkedHashSet<>(List.of("categories", "tags"))).returnAllSubArray(false);
             assertNegatedJoinInAllQueryScopes(condition,
@@ -962,7 +1019,7 @@ class ConditionTest {
         assertThat(after.getQueryText()).containsPattern(predicatePattern.replace("\\$alias", "agg"));
         for (var spec : List.of(ordinary, before, after)) {
             assertThat(spec.getParameters()).containsExactlyElementsOf(params);
-            assertThat(spec.getQueryText()).doesNotContain("IN j1", "IN j2");
+            assertThat(spec.getQueryText()).doesNotContainPattern(" IN j\\d+(?=\\s|\\))");
         }
     }
 

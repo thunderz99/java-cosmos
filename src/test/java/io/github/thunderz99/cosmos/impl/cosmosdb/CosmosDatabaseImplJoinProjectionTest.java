@@ -4,12 +4,26 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
+import com.azure.cosmos.CosmosClient;
+import com.azure.cosmos.CosmosContainer;
+import com.azure.cosmos.models.CosmosQueryRequestOptions;
+import com.azure.cosmos.models.SqlQuerySpec;
+import com.azure.cosmos.util.CosmosPagedIterable;
+import io.github.thunderz99.cosmos.Cosmos;
 import io.github.thunderz99.cosmos.condition.Condition;
 import io.github.thunderz99.cosmos.condition.SubConditionType;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class CosmosDatabaseImplJoinProjectionTest {
 
@@ -51,6 +65,37 @@ class CosmosDatabaseImplJoinProjectionTest {
                 .doesNotContain("FROM j2 IN s");
         assertThat(keyMap).containsOnlyKeys("s0");
         assertThat(keyMap.get("s0")).containsExactly("tags");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void find_should_return_the_projected_array_for_a_negated_elem_match() throws Exception {
+        var db = new CosmosDatabaseImpl(mock(Cosmos.class), "db");
+        db.clientV4 = mock(CosmosClient.class, RETURNS_DEEP_STUBS);
+        var container = mock(CosmosContainer.class);
+        when(db.clientV4.getDatabase("db").getContainer("docs")).thenReturn(container);
+
+        var document = new LinkedHashMap<>(Map.of("id", "doc1", "tags", List.of(Map.of("name", "Python"))));
+        var projectedRow = new LinkedHashMap<>(Map.of("c", document, "s0", List.of()));
+        CosmosPagedIterable<LinkedHashMap> rows = mock(CosmosPagedIterable.class);
+        when(container.queryItems(any(SqlQuerySpec.class), any(CosmosQueryRequestOptions.class), eq(LinkedHashMap.class)))
+                .thenAnswer(invocation -> {
+                    var query = invocation.getArgument(0, SqlQuerySpec.class);
+                    when(rows.stream()).thenReturn(Stream.of(query.getQueryText().contains("ARRAY(SELECT VALUE s")
+                            ? projectedRow : document));
+                    return rows;
+                });
+
+        var condition = Condition.filter(SubConditionType.ELEM_MATCH, Map.of("tags.name", "Java"))
+                .join(Set.of("tags")).not().returnAllSubArray(false);
+        var result = db.find("docs", condition, "p").toMap();
+
+        assertThat(result).containsExactly(Map.of("id", "doc1", "tags", List.of()));
+        var sentQuery = ArgumentCaptor.forClass(SqlQuerySpec.class);
+        verify(container).queryItems(sentQuery.capture(), any(CosmosQueryRequestOptions.class), eq(LinkedHashMap.class));
+        assertThat(sentQuery.getValue().getQueryText())
+                .contains("ARRAY(SELECT VALUE s FROM s IN c[\"tags\"] WHERE  (s[\"name\"] = @param000_tags__name)) s0",
+                        "WHERE NOT( EXISTS( SELECT VALUE j1 FROM j1 IN c[\"tags\"]");
     }
 
     private static void assertRoomProjection(Condition condition, String... comparisons) {

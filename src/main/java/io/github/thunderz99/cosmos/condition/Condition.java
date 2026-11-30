@@ -622,7 +622,9 @@ public class Condition {
                     if (!bindJoinedPredicates) {
                         saveOriginJoinCondition(subFilterQueryToAdd, selectAlias);
                         subFilterQueryToAdd = toJoinQueryText(entry.getKey(), subFilterQueryToAdd, paramIndex, selectAlias);
-                    } else if (exp instanceof SimpleExpression) {
+                    } else {
+                        // A subquery over a nested array still needs its parent element bound.
+                        // The matcher leaves subqueries over the joined array itself intact.
                         subFilterQueryToAdd = bindJoinedQueryText(subFilterQueryToAdd, paramIndex, selectAlias, joinPaths);
                     }
                 }
@@ -750,6 +752,13 @@ public class Condition {
                 }
             } else if (!visiblePaths.isEmpty()) {
                 var expression = parse(key, entry.getValue());
+                if (expression instanceof SubQueryExpression subQuery
+                        && !(SubQueryExpression.ARRAY_CONTAINS_ALL.equals(subQuery.operator)
+                            && subQuery.value instanceof Collection<?> values && values.isEmpty())) {
+                    // Only a nested source needs a parent JOIN. An empty ALL has no array source.
+                    visiblePaths.stream().filter(path -> subQuery.joinKey.startsWith(path + "."))
+                            .findFirst().ifPresent(referencedJoinPaths::add);
+                }
                 var predicates = expression instanceof OrExpressions or ? or.simpleExps
                         : expression instanceof SimpleExpression simple ? List.of(simple) : List.<SimpleExpression>of();
                 for (var predicate : predicates) {
