@@ -52,10 +52,8 @@ public class JoinUtil {
                 // for nested queries
                 if (value instanceof Condition) {
                     joinRelatedFilters.putAll(extractJoinFilters(((Condition) value).filter, join));
-                } else if (value instanceof Collection<?>) {
-                    for (var subFilter : (Collection<?>) value) {
-                        joinRelatedFilters.putAll(extractJoinFilters((Collection<?>) value, join));
-                    }
+                } else if (value instanceof Collection<?> subFilters) {
+                    joinRelatedFilters.putAll(extractJoinFilters(subFilters, join));
                 } else if (value instanceof Map<?, ?>) {
                     joinRelatedFilters.putAll(extractJoinFilters((Map<String, Object>) value, join));
                 }

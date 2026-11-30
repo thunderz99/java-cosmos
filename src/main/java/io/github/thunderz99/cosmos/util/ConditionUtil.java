@@ -426,8 +426,14 @@ public class ConditionUtil {
             }
 
         } else if (key.startsWith(NOT)) {
-            if (value instanceof Collection<?>) {
-                ret = Filters.nor(toBsonFilters((Collection<?>) value, filterOptions));
+            if (value instanceof Collection<?> operands) {
+                var filters = toBsonFilters(operands, filterOptions);
+                if (referencesMultipleJoinedArrays(operands, filterOptions.join)) {
+                    // Bind each array independently and negate their conjunction at document scope.
+                    ret = Filters.nor(Filters.and(filters));
+                } else {
+                    ret = Filters.nor(filters);
+                }
             } else if (value instanceof Condition) {
                 ret = Filters.nor(toBsonFilter((Condition) value, filterOptions));
             } else if (value instanceof Map<?, ?>) {
@@ -491,6 +497,17 @@ public class ConditionUtil {
 
         }
         return ret;
+    }
+
+    /** Determines whether the negated predicates bind to more than one declared array path. */
+    static boolean referencesMultipleJoinedArrays(Collection<?> operands, Set<String> joins) {
+        if (joins.size() < 2) {
+            return false;
+        }
+        var fields = JoinUtil.extractJoinFilters(operands, joins).keySet();
+        return fields.stream()
+                .flatMap(field -> joins.stream().filter(path -> field.startsWith(path + ".")).limit(1))
+                .distinct().limit(2).count() == 2;
     }
 
     /**

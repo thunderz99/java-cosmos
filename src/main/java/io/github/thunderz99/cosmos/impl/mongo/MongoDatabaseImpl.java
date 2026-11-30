@@ -714,7 +714,6 @@ public class MongoDatabaseImpl implements CosmosDatabase {
     AggregateIterable<Document> _findToIterableWithJoin(String coll, Condition cond, String partition) {
 
         Checker.check(CollectionUtils.isNotEmpty(cond.join), "join cannot be empty in findWithJoin");
-        Checker.check(!cond.negative, "Top negative condition is not supported for findWithJoin");
         Checker.check(!cond.returnAllSubArray, "findWithJoin should be used when returnAllSubArray = false");
 
         var container = this.client.getDatabase(coll).getCollection(partition);
@@ -744,7 +743,7 @@ public class MongoDatabaseImpl implements CosmosDatabase {
 
         // 2. project stage
         // Add the $project stage to filter(using $filter) values in arrays specified by cond.join
-        // extract the filters related to join in order to get the matching array elements
+        // Project the matching elements even when .not() negates the document-level match.
         var joinRelatedFilters = JoinUtil.extractJoinFilters(cond.filter, cond.join);
 
         var projectStage = new Document();
