@@ -101,9 +101,9 @@ public class PGSimpleExpression4Join implements Expression {
     public CosmosSqlQuerySpec toQuerySpec(AtomicInteger paramIndex, String selectAlias) {
 
         var joinKey = "";
-        for(var subKey : this.join) {
+        for (var subKey : this.join) {
             Checker.checkNotBlank(subKey, "key");
-            if(StringUtils.contains(this.key, subKey)){
+            if (StringUtils.equals(this.key, subKey) || StringUtils.startsWith(this.key, subKey + ".")) {
                 joinKey = subKey;
             }
         }

@@ -124,6 +124,9 @@ public class PostgresDatabaseImplTest {
         db.createTableIfNotExists(host, "UserSorts");
         db.createTableIfNotExists(host, "SearchViews");
         db.createTableIfNotExists(host, longPartitionName);
+        for (var partition : AggregateFieldComparisonTestSupport.PARTITIONS) {
+            db.createTableIfNotExists(host, partition);
+        }
 
         initFamiliesData();
         initData4ComplexQuery();
@@ -2332,8 +2335,7 @@ public class PostgresDatabaseImplTest {
         var prefix = "aggregate_field_comparison_" + RandomStringUtils.randomAlphanumeric(8);
         var matchingId = prefix + "_match";
         var mismatchingId = prefix + "_mismatch";
-        var jsonNull = new LinkedHashMap<String, Object>(Map.of("id", prefix + "_json_null", "name", "null"));
-        jsonNull.put("memberId", null);
+        var jsonNullId = prefix + "_json_null";
         var documents = List.of(
                 Map.of("id", matchingId, "name", matchingId, "memberId", matchingId),
                 Map.of("id", mismatchingId, "name", "different", "memberId", mismatchingId),
@@ -2343,13 +2345,16 @@ public class PostgresDatabaseImplTest {
                 Map.of("id", prefix + "_boolean", "name", "true", "memberId", true),
                 Map.of("id", prefix + "_array", "name", "[\"A\"]", "memberId", List.of("A")),
                 Map.of("id", prefix + "_object", "name", "{\"a\": 1}", "memberId", Map.of("a", 1)),
-                jsonNull);
+                Map.of("id", jsonNullId, "name", "null"));
         var before = Condition.filter("id STARTSWITH", prefix);
 
         try {
             for (var document : documents) {
                 db.upsert(host, document, partition);
             }
+
+            db.patch(host, jsonNullId, PatchOperations.create().set("/memberId", null), partition);
+            assertThat(db.read(host, jsonNullId, partition).toMap()).containsEntry("memberId", null);
 
             // The same business ID is the text id in history OFF and the JSONB memberId in history ON.
             var historyOff = Aggregate.function("COUNT(1) AS counts").groupBy("id", "name")
@@ -2386,36 +2391,23 @@ public class PostgresDatabaseImplTest {
     }
 
     @Test
-    void aggregate_should_compare_text_and_jsonb_group_keys_alongside_an_array_join() throws Exception {
-        var partition = "Users2";
-        var prefix = "aggregate_join_field_comparison_" + RandomStringUtils.randomAlphanumeric(8);
-        var matchingTags = List.of(Map.of("code", "keep"));
-        var documents = List.of(
-                Map.of("id", prefix + "_match", "name", "match", "memberId", "match", "tags", matchingTags),
-                Map.of("id", prefix + "_join_mismatch", "name", "skip", "memberId", "skip",
-                        "tags", List.of(Map.of("code", "skip"))),
-                Map.of("id", prefix + "_field_mismatch", "name", "other", "memberId", "different", "tags", matchingTags));
-        var before = Condition.filter("id STARTSWITH", prefix);
+    void aggregate_should_compare_group_keys() throws Exception {
+        AggregateFieldComparisonTestSupport.assertGroupKeyComparisons(db, host);
+    }
 
-        try {
-            for (var document : documents) {
-                db.upsert(host, document, partition);
-            }
+    @Test
+    void aggregate_should_compare_group_keys_alongside_an_array_join() throws Exception {
+        AggregateFieldComparisonTestSupport.assertGroupKeyComparisonsWithArrayJoin(db, host);
+    }
 
-            var aggregate = Aggregate.function("COUNT(*) AS counts").groupBy("name", "memberId", "tags");
-            var comparisons = List.of(
-                    Condition.filter("tags.code =", "keep", "name =", Condition.key("memberId")),
-                    Condition.filter("tags.code =", "keep", "memberId =", Condition.key("name")));
-            for (var comparison : comparisons) {
-                aggregate.conditionAfterAggregate(comparison.join(Set.of("tags")));
-                assertThat(db.aggregate(host, aggregate, before, partition).toMap())
-                        .containsExactly(Map.of("name", "match", "memberId", "match", "tags", matchingTags, "counts", 1));
-            }
-        } finally {
-            for (var document : documents) {
-                db.delete(host, (String) document.get("id"), partition);
-            }
-        }
+    @Test
+    void aggregate_should_compare_regex_fields() throws Exception {
+        AggregateFieldComparisonTestSupport.assertRegexFieldComparisons(db, host);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_with_projected_aliases() throws Exception {
+        AggregateFieldComparisonTestSupport.assertProjectedFieldComparisons(db, host);
     }
 
     @Test
@@ -2440,30 +2432,8 @@ public class PostgresDatabaseImplTest {
     }
 
     @Test
-    void aggregate_should_compare_id_extrema_with_jsonb_string_group_keys() throws Exception {
-        var partition = "Users2";
-        var prefix = "aggregate_id_extrema_" + RandomStringUtils.randomAlphanumeric(8);
-        var matchingId = prefix + "_match";
-        var mismatchingId = prefix + "_mismatch";
-        var before = Condition.filter("id STARTSWITH", prefix);
-
-        try {
-            db.upsert(host, Map.of("id", matchingId, "memberId", matchingId), partition);
-            db.upsert(host, Map.of("id", mismatchingId, "memberId", "different"), partition);
-
-            var aggregate = Aggregate.function("MIN(c.id) AS minId, MAX(c.id) AS maxId").groupBy("memberId");
-            var comparisons = List.of(
-                    Condition.filter("minId =", Condition.key("memberId"), "memberId =", Condition.key("maxId")),
-                    Condition.filter("memberId =", Condition.key("minId"), "maxId =", Condition.key("memberId")));
-            for (var comparison : comparisons) {
-                aggregate.conditionAfterAggregate(comparison);
-                assertThat(db.aggregate(host, aggregate, before, partition).toMap())
-                        .containsExactly(Map.of("memberId", matchingId, "minId", matchingId, "maxId", matchingId));
-            }
-        } finally {
-            db.delete(host, matchingId, partition);
-            db.delete(host, mismatchingId, partition);
-        }
+    void aggregate_should_compare_group_keys_with_id_extrema() throws Exception {
+        AggregateFieldComparisonTestSupport.assertIdExtremaComparisons(db, host);
     }
 
     @Test

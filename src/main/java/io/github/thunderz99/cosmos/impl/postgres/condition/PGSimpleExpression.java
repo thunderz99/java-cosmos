@@ -324,8 +324,16 @@ public class PGSimpleExpression implements Expression {
                 param.value = "%" + param.getValue() + "%";
             }
             case "REGEXMATCH" -> {
-                // use `text_field ~ '^abc'`
-                querySpec.setQueryText(String.format(" (%s ~ %s)", textFunctionOperand(formattedKey), valuePart));
+                var regexInput = textFunctionOperand(formattedKey);
+                if (paramValue instanceof FieldKey pattern) {
+                    if (jsonbAggregateOutput) {
+                        regexInput = PGKeyUtil.getJsonbStringForComparison(formattedKey);
+                    }
+                    if (jsonbAggregateAliases.contains(StringUtils.unwrap(pattern.keyName, '"'))) {
+                        valuePart = PGKeyUtil.getJsonbStringForComparison(valuePart);
+                    }
+                }
+                querySpec.setQueryText(" (%s ~ %s)".formatted(regexInput, valuePart));
             }
             case "ARRAY_CONTAINS" -> {
                 // use data->'skills' ?? 'Java'

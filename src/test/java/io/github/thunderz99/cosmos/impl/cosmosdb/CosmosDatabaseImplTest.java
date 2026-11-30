@@ -1827,6 +1827,11 @@ class CosmosDatabaseImplTest {
     }
 
     @Test
+    void aggregate_should_compare_regex_fields() throws Exception {
+        AggregateFieldComparisonTestSupport.assertRegexFieldComparisons(db, coll);
+    }
+
+    @Test
     void aggregate_should_compare_group_keys_with_projected_aliases() throws Exception {
         AggregateFieldComparisonTestSupport.assertProjectedFieldComparisons(db, coll);
     }

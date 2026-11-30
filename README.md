@@ -481,6 +481,9 @@ boolean, array, object, JSON null, or SQL `NULL`, the comparison yields SQL
 `UNKNOWN`, so that predicate alone does not select the group. A SQL `NULL`
 text operand also yields `UNKNOWN`.
 
+`RegexMatch` also accepts a pattern from another projected field via
+`Condition.key(...)`. Both operands must contain strings.
+
 ```java
 var matchingNames = Aggregate.function("COUNT(1) AS counts")
         .groupBy("name", "memberId")

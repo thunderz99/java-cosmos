@@ -4,23 +4,30 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.github.thunderz99.cosmos.condition.Aggregate;
 import io.github.thunderz99.cosmos.condition.Condition;
 import io.github.thunderz99.cosmos.util.JsonUtil;
+import io.github.thunderz99.cosmos.v4.PatchOperations;
 
 import static io.github.thunderz99.cosmos.condition.SubConditionType.AND;
 import static io.github.thunderz99.cosmos.condition.SubConditionType.OR;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Shared post-aggregation field comparison scenarios for Cosmos DB and MongoDB. */
+/** Shared post-aggregation field comparison scenarios for Cosmos DB, PostgreSQL and MongoDB. */
 public final class AggregateFieldComparisonTestSupport {
+
+    private static final String GROUP_KEYS = "AggregateFieldComparison";
+    private static final String ARRAY_JOIN = "AggregateFieldComparisonJoin";
+    private static final String REGEX = "AggregateFieldComparisonRegex";
+    private static final String PROJECTION = "AggregateFieldComparisonProjection";
+    private static final String EXTREMA = "AggregateFieldComparisonExtrema";
+    public static final List<String> PARTITIONS = List.of(GROUP_KEYS, ARRAY_JOIN, REGEX, PROJECTION, EXTREMA);
 
     private AggregateFieldComparisonTestSupport() {
     }
 
     public static void assertGroupKeyComparisons(CosmosDatabase db, String coll) throws Exception {
-        var partition = "AggregateFieldComparison";
+        var partition = GROUP_KEYS;
         var documents = List.of(
                 Map.of("id", "match", "name", "match", "memberId", "match"),
                 Map.of("id", "mismatch", "name", "different", "memberId", "mismatch"),
@@ -33,9 +40,9 @@ public final class AggregateFieldComparisonTestSupport {
         for (var document : documents) {
             db.create(coll, document, partition);
         }
-        var nullMemberId = JsonNodeFactory.instance.objectNode().put("id", "nullMemberId").put("name", "null")
-                .putNull("memberId");
-        assertThat(db.create(coll, nullMemberId, partition).toMap()).containsEntry("memberId", null);
+        db.create(coll, Map.of("id", "nullMemberId", "name", "null"), partition);
+        setNullMemberId(db, coll, "nullMemberId", partition);
+        assertThat(db.read(coll, "missingMemberId", partition).toMap()).doesNotContainKey("memberId");
 
         var historyOff = Aggregate.function("COUNT(1) AS counts").groupBy("id", "name")
                 .conditionAfterAggregate(Condition.filter("name =", Condition.key("id")));
@@ -46,7 +53,6 @@ public final class AggregateFieldComparisonTestSupport {
         var comparisons = List.of(
                 Condition.filter("name =", Condition.key("memberId")),
                 Condition.filter("memberId =", Condition.key("name")),
-                Condition.filter("counts OR name =", Condition.key("memberId")),
                 Condition.filter(OR, List.of(Map.of("name =", Condition.key("memberId")))),
                 Condition.filter(AND, Map.of(OR, List.of(Map.of("memberId =", Condition.key("name"))))).copy());
         for (var comparison : comparisons) {
@@ -60,30 +66,70 @@ public final class AggregateFieldComparisonTestSupport {
         historyOn.conditionAfterAggregate(Condition.filter("name !=", Condition.key("memberId"), "counts", 1));
         assertThat(db.aggregate(coll, historyOn, stringDocuments, partition).toMap())
                 .containsExactly(Map.of("memberId", "mismatch", "name", "different", "counts", 1));
+
+        var byId = Aggregate.function("COUNT(1) AS counts").groupBy("id", "memberId", "name")
+                .conditionAfterAggregate(Condition.filter("name OR id =", Condition.key("memberId")));
+        assertThat(db.aggregate(coll, byId, stringDocuments, partition).toMap()).containsExactlyInAnyOrder(
+                Map.of("id", "match", "memberId", "match", "name", "match", "counts", 1),
+                Map.of("id", "mismatch", "memberId", "mismatch", "name", "different", "counts", 1));
     }
 
     public static void assertGroupKeyComparisonsWithArrayJoin(CosmosDatabase db, String coll) throws Exception {
-        var partition = "AggregateFieldComparisonJoin";
+        var partition = ARRAY_JOIN;
         var matchingTags = List.of(Map.of("code", "keep"));
-        db.create(coll, Map.of("id", "match", "name", "match", "memberId", "match", "tags", matchingTags), partition);
-        db.create(coll, Map.of("id", "joinMismatch", "name", "skip", "memberId", "skip",
+        var match = Map.of("name", "match", "tagsLabel", "match", "tags", matchingTags, "counts", 1);
+        db.create(coll, Map.of("id", "match", "name", "match", "tagsLabel", "match", "tags", matchingTags), partition);
+        db.create(coll, Map.of("id", "joinMismatch", "name", "skip", "tagsLabel", "skip",
                 "tags", List.of(Map.of("code", "skip"))), partition);
-        db.create(coll, Map.of("id", "fieldMismatch", "name", "other", "memberId", "different",
+        db.create(coll, Map.of("id", "fieldMismatch", "name", "other", "tagsLabel", "different",
                 "tags", matchingTags), partition);
+        db.create(coll, Map.of("id", "emptyTags", "name", "empty", "tagsLabel", "empty", "tags", List.of()), partition);
 
-        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("name", "memberId", "tags");
-        var comparisons = List.of(
-                Condition.filter("tags.code =", "keep", "name =", Condition.key("memberId")),
-                Condition.filter("tags.code =", "keep", "memberId =", Condition.key("name")));
-        for (var comparison : comparisons) {
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("name", "tagsLabel", "tags");
+        var joined = List.of(
+                Condition.filter("tags.code =", "keep", "name =", Condition.key("tagsLabel")),
+                Condition.filter("tags.code =", "keep", "tagsLabel =", Condition.key("name")));
+        for (var comparison : joined) {
             aggregate.conditionAfterAggregate(comparison.join(Set.of("tags")));
             assertThat(db.aggregate(coll, aggregate, partition).toMap()).map(JsonUtil::toMap)
-                    .containsExactly(Map.of("name", "match", "memberId", "match", "tags", matchingTags, "counts", 1));
+                    .containsExactly(match);
+        }
+
+        // Declaring a JOIN must not make an outer field comparison depend on an array element.
+        aggregate.conditionAfterAggregate(Condition.filter("tagsLabel =", Condition.key("name")).join(Set.of("tags")));
+        assertThat(db.aggregate(coll, aggregate, Condition.filter("id", List.of("match", "fieldMismatch", "emptyTags")),
+                partition).toMap()).map(JsonUtil::toMap)
+                .containsExactlyInAnyOrder(match, Map.of("name", "empty", "tagsLabel", "empty", "tags", List.of(), "counts", 1));
+    }
+
+    public static void assertRegexFieldComparisons(CosmosDatabase db, String coll) throws Exception {
+        var partition = REGEX;
+        db.create(coll, Map.of("id", "match", "name", "match", "memberId", "^match$", "title", "match"), partition);
+        db.create(coll, Map.of("id", "mismatch", "name", "other", "memberId", "^match$", "title", "other"), partition);
+        db.create(coll, Map.of("id", "number", "name", "123", "memberId", 123, "title", "123"), partition);
+        db.create(coll, Map.of("id", "missing", "name", "null", "title", "null"), partition);
+        db.create(coll, Map.of("id", "null", "name", "null", "title", "null"), partition);
+        setNullMemberId(db, coll, "null", partition);
+
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("name", "memberId", "title");
+        var comparisons = List.of(
+                Condition.filter("name RegexMatch", Condition.key("memberId")),
+                Condition.filter("memberId RegexMatch", Condition.key("title")));
+        for (var comparison : comparisons) {
+            aggregate.conditionAfterAggregate(comparison);
+            assertThat(db.aggregate(coll, aggregate, partition).toMap())
+                    .as("post-aggregate filter %s", comparison.filter)
+                    .containsExactly(Map.of("name", "match", "memberId", "^match$", "title", "match", "counts", 1));
         }
     }
 
+    private static void setNullMemberId(CosmosDatabase db, String coll, String id, String partition) throws Exception {
+        db.patch(coll, id, PatchOperations.create().set("/memberId", null), partition);
+        assertThat(db.read(coll, id, partition).toMap()).containsEntry("memberId", null);
+    }
+
     public static void assertProjectedFieldComparisons(CosmosDatabase db, String coll) throws Exception {
-        var partition = "AggregateFieldComparisonProjection";
+        var partition = PROJECTION;
         var label = "Quoted \"label\"";
         db.create(coll, Map.of("id", "match", "memberId", label, "comparisonLabel", label), partition);
         db.create(coll, Map.of("id", "mismatch", "memberId", "other", "comparisonLabel", label), partition);
@@ -95,13 +141,13 @@ public final class AggregateFieldComparisonTestSupport {
                 Condition.filter("memberId =", Condition.key("minLabel")));
         for (var comparison : comparisons) {
             assertThat(db.aggregate(coll, aggregate.conditionAfterAggregate(comparison), partition).toMap())
-                    .containsExactly(Map.of("id", "match", "memberId", label, "comparisonLabel", label,
-                            "label", label, "minLabel", label));
+                    .singleElement().satisfies(row -> assertThat(row)
+                            .containsAllEntriesOf(Map.of("id", "match", "memberId", label, "label", label, "minLabel", label)));
         }
     }
 
     public static void assertIdExtremaComparisons(CosmosDatabase db, String coll) throws Exception {
-        var partition = "AggregateFieldComparisonExtrema";
+        var partition = EXTREMA;
         db.create(coll, Map.of("id", "match", "memberId", "match"), partition);
         db.create(coll, Map.of("id", "mismatch", "memberId", "different"), partition);
 

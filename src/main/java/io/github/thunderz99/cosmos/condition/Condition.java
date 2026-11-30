@@ -665,7 +665,7 @@ public class Condition {
     String toJoinQueryText(String key, String subFilterQueryToAdd, AtomicInteger paramIndex, String selectAlias) {
         for (String joinPart : this.join) {
             var arraySource = getFormattedKey(joinPart, selectAlias);
-            if (key.contains(joinPart) || subFilterQueryToAdd.contains(arraySource)) {
+            if (referencesJoinPath(key, joinPart) || subFilterQueryToAdd.contains(arraySource)) {
                 var elementAlias = "j" + paramIndex;
                 var elementFilter = subFilterQueryToAdd.replace(arraySource, elementAlias);
                 return wrapJoinQueryText(arraySource, elementAlias, elementFilter);
