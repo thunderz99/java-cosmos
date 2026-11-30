@@ -1817,6 +1817,26 @@ class CosmosDatabaseImplTest {
     }
 
     @Test
+    void aggregate_should_compare_group_keys() throws Exception {
+        AggregateFieldComparisonTestSupport.assertGroupKeyComparisons(db, coll);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_alongside_an_array_join() throws Exception {
+        AggregateFieldComparisonTestSupport.assertGroupKeyComparisonsWithArrayJoin(db, coll);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_with_projected_aliases() throws Exception {
+        AggregateFieldComparisonTestSupport.assertProjectedFieldComparisons(db, coll);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_with_id_extrema() throws Exception {
+        AggregateFieldComparisonTestSupport.assertIdExtremaComparisons(db, coll);
+    }
+
+    @Test
     public void aggregate_should_work_with_condition_afterwards() throws Exception {
 
         // test aggregate with afterwards filter

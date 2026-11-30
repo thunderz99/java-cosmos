@@ -831,9 +831,9 @@ public class Condition {
         if (value instanceof Condition) {
             // single condition
             return (Condition) value;
-        } else if (value instanceof Map<?, ?>) {
+        } else if (value instanceof Map<?, ?> map) {
             // single condition in the form of map
-            return new Condition(JsonUtil.toMap(value));
+            return fromSubConditionMap(map);
         } else if (value instanceof Collection<?>) {
             throw new IllegalArgumentException("Cannot convert input to a single condition. Ensure the input is a single value(not a collection)." + value);
         }
