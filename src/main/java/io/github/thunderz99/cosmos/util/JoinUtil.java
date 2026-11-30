@@ -13,9 +13,14 @@ import io.github.thunderz99.cosmos.condition.Condition;
  */
 public class JoinUtil {
 
-    /** Matches element references without replacing the array source of an existing Cosmos DB subquery. */
+    /**
+     * Matches references that should use the current joined element.
+     * {@code IN c["rooms"]["no"]} must read {@code no} from the current room,
+     * while {@code IN c["rooms"]} already iterates the entire array.
+     */
     public static Pattern cosmosJoinReferencePattern(String arraySource) {
-        return Pattern.compile("(?<! IN )" + Pattern.quote(arraySource));
+        var reference = Pattern.quote(arraySource);
+        return Pattern.compile(reference + "(?=\\[)|(?<! IN )" + reference);
     }
 
     /**
