@@ -1995,6 +1995,31 @@ class MongoDatabaseImplTest {
     }
 
     @Test
+    void aggregate_should_compare_group_keys() throws Exception {
+        AggregateFieldComparisonTestSupport.assertGroupKeyComparisons(db, host);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_alongside_an_array_join() throws Exception {
+        AggregateFieldComparisonTestSupport.assertGroupKeyComparisonsWithArrayJoin(db, host);
+    }
+
+    @Test
+    void aggregate_should_compare_regex_fields() throws Exception {
+        AggregateFieldComparisonTestSupport.assertRegexFieldComparisons(db, host);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_with_projected_aliases() throws Exception {
+        AggregateFieldComparisonTestSupport.assertProjectedFieldComparisons(db, host);
+    }
+
+    @Test
+    void aggregate_should_compare_group_keys_with_id_extrema() throws Exception {
+        AggregateFieldComparisonTestSupport.assertIdExtremaComparisons(db, host);
+    }
+
+    @Test
     public void aggregate_should_work_with_condition_afterwards() throws Exception {
 
         // test aggregate with afterwards filter

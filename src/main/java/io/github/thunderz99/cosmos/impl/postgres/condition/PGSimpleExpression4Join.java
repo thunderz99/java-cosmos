@@ -3,6 +3,7 @@ package io.github.thunderz99.cosmos.impl.postgres.condition;
 import io.github.thunderz99.cosmos.condition.Condition;
 import io.github.thunderz99.cosmos.condition.Condition.OperatorType;
 import io.github.thunderz99.cosmos.condition.Expression;
+import io.github.thunderz99.cosmos.condition.FieldKey;
 import io.github.thunderz99.cosmos.dto.CosmosSqlParameter;
 import io.github.thunderz99.cosmos.dto.CosmosSqlQuerySpec;
 import io.github.thunderz99.cosmos.impl.postgres.dto.QueryContext;
@@ -100,16 +101,19 @@ public class PGSimpleExpression4Join implements Expression {
     public CosmosSqlQuerySpec toQuerySpec(AtomicInteger paramIndex, String selectAlias) {
 
         var joinKey = "";
-        for(var subKey : this.join) {
+        for (var subKey : this.join) {
             Checker.checkNotBlank(subKey, "key");
-            if(StringUtils.contains(this.key, subKey)){
+            if (StringUtils.equals(this.key, subKey) || StringUtils.startsWith(this.key, subKey + ".")) {
                 joinKey = subKey;
             }
         }
 
-        if(StringUtils.isEmpty(joinKey)){
-            // joinKey not match, so this is a normal PGSimpleExpression
-            var exp = new PGSimpleExpression(this.key, this.value, this.operator);
+        if (StringUtils.isEmpty(joinKey)) {
+            // Field references outside the joined array use the outer projection types.
+            var exp = this.value instanceof FieldKey
+                    ? new PGSimpleExpression(this.key, this.value, this.operator,
+                            queryContext.jsonbAggregateAliases, queryContext.textAggregateAliases)
+                    : new PGSimpleExpression(this.key, this.value, this.operator);
             return exp.toQuerySpec(paramIndex, selectAlias);
         }
 

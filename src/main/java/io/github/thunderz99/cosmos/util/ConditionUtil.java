@@ -195,7 +195,9 @@ public class ConditionUtil {
         // preprocess for JOIN
         // convert "area.city.street.rooms.floor" to "floor" to get ready for "$elemMatch";
         var originKey = key;
-        var joinKey = filterOptions.join.stream().filter(joinPart -> StringUtils.startsWith(originKey, joinPart)).findFirst();
+        var joinKey = filterOptions.join.stream()
+                .filter(path -> originKey.equals(path) || StringUtils.startsWithAny(originKey, path + ".", path + " "))
+                .findFirst();
 
         var elemMatch = false;
         if (joinKey.isPresent()) {
@@ -241,7 +243,9 @@ public class ConditionUtil {
                     ret = Filters.regex(field, ".*" + Pattern.quote(value.toString()) + ".*");
                     break;
                 case "RegexMatch":
-                    ret = Filters.regex(field, value.toString());
+                    ret = value instanceof FieldKey pattern
+                            ? regexFieldMatch(field, pattern.keyName)
+                            : Filters.regex(field, value.toString());
                     break;
                 case "IS_DEFINED":
                     ret = Filters.exists(field, Boolean.valueOf(value.toString()));
@@ -378,6 +382,17 @@ public class ConditionUtil {
         }
 
         return ret;
+    }
+
+    /** Match against a regular expression stored in another field. */
+    static Bson regexFieldMatch(String field, String patternField) {
+        var input = "$" + field;
+        var regex = "$" + patternField;
+        var bothStrings = new Document("$and", List.of(
+                new Document("$eq", List.of(new Document("$type", input), "string")),
+                new Document("$eq", List.of(new Document("$type", regex), "string"))));
+        var match = new Document("$regexMatch", new Document("input", input).append("regex", regex));
+        return Filters.expr(new Document("$cond", List.of(bothStrings, match, false)));
     }
 
     /**

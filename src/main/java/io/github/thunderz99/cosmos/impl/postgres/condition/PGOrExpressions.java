@@ -38,13 +38,21 @@ public class PGOrExpressions implements Expression {
      * Give each shorthand OR branch the JSONB aliases from the aggregate projection.
      */
     public PGOrExpressions(String key, Object value, String operator, Set<String> jsonbAggregateAliases) {
+        this(key, value, operator, jsonbAggregateAliases, Set.of());
+    }
+
+    /**
+     * Give each shorthand OR branch the JSONB and text aliases from the aggregate projection.
+     */
+    public PGOrExpressions(String key, Object value, String operator, Set<String> jsonbAggregateAliases,
+                           Set<String> textAggregateAliases) {
         var keys = key.split(" OR ");
 
         if (keys.length == 0) {
             return;
         }
         this.simpleExps = List.of(keys).stream()
-                .map(k -> new PGSimpleExpression(k, value, operator, jsonbAggregateAliases))
+                .map(k -> new PGSimpleExpression(k, value, operator, jsonbAggregateAliases, textAggregateAliases))
                 .collect(Collectors.toList());
     }
 

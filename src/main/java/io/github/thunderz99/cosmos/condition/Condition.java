@@ -665,7 +665,7 @@ public class Condition {
     String toJoinQueryText(String key, String subFilterQueryToAdd, AtomicInteger paramIndex, String selectAlias) {
         for (String joinPart : this.join) {
             var arraySource = getFormattedKey(joinPart, selectAlias);
-            if (key.contains(joinPart) || subFilterQueryToAdd.contains(arraySource)) {
+            if (referencesJoinPath(key, joinPart) || subFilterQueryToAdd.contains(arraySource)) {
                 var elementAlias = "j" + paramIndex;
                 var elementFilter = subFilterQueryToAdd.replace(arraySource, elementAlias);
                 return wrapJoinQueryText(arraySource, elementAlias, elementFilter);
@@ -831,9 +831,9 @@ public class Condition {
         if (value instanceof Condition) {
             // single condition
             return (Condition) value;
-        } else if (value instanceof Map<?, ?>) {
+        } else if (value instanceof Map<?, ?> map) {
             // single condition in the form of map
-            return new Condition(JsonUtil.toMap(value));
+            return fromSubConditionMap(map);
         } else if (value instanceof Collection<?>) {
             throw new IllegalArgumentException("Cannot convert input to a single condition. Ensure the input is a single value(not a collection)." + value);
         }
@@ -1205,11 +1205,71 @@ public class Condition {
 		for (var entry : filter.entrySet()) {
 			var key = entry.getKey();
 			var value = entry.getValue();
-			ret.put(key, copyValue(value));
+			ret.put(key, isLogicalSubCondition(key) ? copySubConditionValue(value) : copyValue(value));
 		}
 
 		return ret;
 	}
+
+    /** Build a condition from a filter map while retaining typed field references. */
+    public static Condition fromSubConditionMap(Map<?, ?> filter) {
+        return new Condition(copySubConditionMap(filter));
+    }
+
+    static boolean isLogicalSubCondition(String key) {
+        return StringUtils.startsWithAny(key, SubConditionType.AND, SubConditionType.OR, SubConditionType.NOT);
+    }
+
+    /** Copy logical subconditions without treating their filter maps as literal JSON objects. */
+    static Object copySubConditionValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            return copySubConditionMap(map);
+        }
+        if (value instanceof Collection<?> children) {
+            return children.stream().map(Condition::copySubConditionValue).collect(Collectors.toList());
+        }
+        return copyValue(value);
+    }
+
+    /** Keep the existing JSON conversion for literal values, and restore typed query operands. */
+    static Map<String, Object> copySubConditionMap(Map<?, ?> filter) {
+        var copy = JsonUtil.toMap(filter);
+        restoreSubConditionValues(filter, copy);
+        return copy;
+    }
+
+    /** Restore field references only at filter entries, including those in nested logical conditions. */
+    static void restoreSubConditionValues(Map<?, ?> original, Map<String, Object> copy) {
+        original.forEach((key, value) -> {
+            if (key instanceof String name) {
+                if (value instanceof FieldKey) {
+                    copy.put(name, copyValue(value));
+                } else if (isLogicalSubCondition(name)) {
+                    copy.computeIfPresent(name, (ignored, converted) -> restoreSubConditionValue(value, converted));
+                }
+            }
+        });
+    }
+
+    /** Restore typed values within a subcondition that has already been converted by Jackson. */
+    static Object restoreSubConditionValue(Object original, Object copy) {
+        if (original instanceof Condition condition) {
+            return condition.copy();
+        }
+        if (original instanceof Map<?, ?> map && copy instanceof Map<?, ?>) {
+            @SuppressWarnings("unchecked")
+            var copiedMap = (Map<String, Object>) copy;
+            restoreSubConditionValues(map, copiedMap);
+        } else if (original instanceof Collection<?> children && copy instanceof List<?> copiedChildren) {
+            var restored = new ArrayList<>(copiedChildren.size());
+            var originals = children.iterator();
+            for (var copiedChild : copiedChildren) {
+                restored.add(restoreSubConditionValue(originals.next(), copiedChild));
+            }
+            return restored;
+        }
+        return copy;
+    }
 
 	/**
 	 * deep copy the value according to value's class
@@ -1217,7 +1277,7 @@ public class Condition {
 	 * @param value
 	 * @return copied value
 	 */
-	Object copyValue(Object value) {
+	static Object copyValue(Object value) {
 
 		if (value == null) {
 			return value;
@@ -1228,10 +1288,15 @@ public class Condition {
 			return ((Condition) value).copy();
 		}
 
+        // Preserve the field reference when copying a condition for SQL generation.
+        if (value instanceof FieldKey fieldKey) {
+            return new FieldKey(fieldKey.keyName);
+        }
+
 		// if value is a collection
 		if (value instanceof Collection<?>) {
 			var coll = (Collection<?>) value;
-			return coll.stream().map(item -> copyValue(item)).collect(Collectors.toList());
+			return coll.stream().map(Condition::copyValue).collect(Collectors.toList());
 		}
 
         // primitive type

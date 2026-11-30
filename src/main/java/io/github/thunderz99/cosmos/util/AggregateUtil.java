@@ -111,6 +111,7 @@ public class AggregateUtil {
 
         // preProjections for SUM(ARRAY_LENGTH(xxx))
         var preFieldProjections = new Document();
+        var simpleFieldProjections = new Document();
 
         var functionParts = aggregate.function.split(",");
 
@@ -166,7 +167,7 @@ public class AggregateUtil {
                 } else {
                     // simple field. like: c.address.state AS result
                     // $project: { result : $address__state }
-                    preFieldProjections.append(alias, "$" + fieldInPipeline);
+                    simpleFieldProjections.append(alias, "$" + fieldInPipeline);
                 }
             }
 
@@ -186,6 +187,16 @@ public class AggregateUtil {
 
             }
         }
+
+        var hasGroupedAccumulators = groupId != null && !accumulators.isEmpty();
+        simpleFieldProjections.forEach((alias, source) -> {
+            if (hasGroupedAccumulators && groupId.containsValue(source)) {
+                // Each group has one value for a grouped source field, so its alias can use $first.
+                accumulators.add(Accumulators.first(alias, source));
+            } else {
+                preFieldProjections.append(alias, source);
+            }
+        });
 
         var subPipelines = new ArrayList<Bson>();
 

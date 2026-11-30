@@ -71,6 +71,11 @@ public class QueryContext extends RecordData {
      */
     public Set<String> jsonbAggregateAliases = Set.of();
 
+    /**
+     * Output column names whose projected SQL type is text. Other types, such as COUNT results, are excluded.
+     */
+    public Set<String> textAggregateAliases = Set.of();
+
     public String schemaName;
 
     public String tableName;

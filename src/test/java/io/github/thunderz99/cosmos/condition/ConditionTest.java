@@ -1195,6 +1195,39 @@ class ConditionTest {
 	}
 
 	@Test
+	public void copy_should_preserve_field_references() {
+        var field = Condition.key("memberId");
+        var original = Condition.filter("name =", field);
+
+        var copiedValue = original.copy().filter.get("name =");
+        assertThat(copiedValue).isInstanceOf(FieldKey.class).isNotSameAs(field);
+        var copiedField = (FieldKey) copiedValue;
+        assertThat(copiedField.keyName).isEqualTo("memberId");
+
+        copiedField.keyName = "id";
+        assertThat(field.keyName).isEqualTo("memberId");
+    }
+
+    @Test
+    void copy_should_preserve_field_references_inside_map_subconditions() {
+        var field = Condition.key("memberId");
+        var literal = Map.of("keyName", "memberId");
+        var original = Condition.filter(SubConditionType.OR, List.of(
+                Map.of(SubConditionType.AND, Map.of("name =", field, "metadata =", literal))));
+
+        var copiedOr = (List<?>) original.copy().filter.get(SubConditionType.OR);
+        var copiedAnd = (Map<?, ?>) ((Map<?, ?>) copiedOr.get(0)).get(SubConditionType.AND);
+        var copiedValue = copiedAnd.get("name =");
+        assertThat(copiedValue).isInstanceOf(FieldKey.class).isNotSameAs(field);
+        assertThat(copiedAnd.get("metadata =")).isEqualTo(literal);
+
+        var copiedField = (FieldKey) copiedValue;
+        assertThat(copiedField.keyName).isEqualTo("memberId");
+        copiedField.keyName = "id";
+        assertThat(field.keyName).isEqualTo("memberId");
+    }
+
+	@Test
 	public void copy_should_work_for_rawsql() {
 		{
 			//simple cond

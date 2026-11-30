@@ -129,6 +129,14 @@ public class PGKeyUtil {
     }
 
     /**
+     * Extract a JSONB string for comparison with a text column. Other JSONB types and
+     * SQL NULL yield SQL NULL so they remain unknown in both equality and inequality predicates.
+     */
+    public static String getJsonbStringForComparison(String column) {
+        return "(CASE WHEN jsonb_typeof(%s) = 'string' THEN %s END)".formatted(column, getJsonbRootText(column));
+    }
+
+    /**
      * Apply the parameter's SQL comparison type to a text expression. Numeric filters
      * treat an empty string as SQL NULL for compatibility with existing document filters.
      */
