@@ -2,6 +2,7 @@ package io.github.thunderz99.cosmos.condition;
 
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.github.thunderz99.cosmos.dto.CosmosSqlParameter;
@@ -41,6 +42,11 @@ public class ElemMatchExpression implements Expression {
 
     @Override
     public CosmosSqlQuerySpec toQuerySpec(AtomicInteger paramIndex, String selectAlias) {
+        return toQuerySpec(paramIndex, selectAlias, null);
+    }
+
+    /** Uses a single array element for all predicates, including with inherited JOIN paths. */
+    CosmosSqlQuerySpec toQuerySpec(AtomicInteger paramIndex, String selectAlias, Set<String> joinPaths) {
         // Determine the array field name from the subFilters keys.
         // Expects keys like "arrayField.subField".
         var arrayField = subFilters.keySet().stream().findFirst()
@@ -71,11 +77,16 @@ public class ElemMatchExpression implements Expression {
 
         // Combine all sub-condition texts with " AND " to form the WHERE clause for the array elements.
         var combinedCondText = String.join(" AND ", subCondTexts);
+        if (joinPaths != null) {
+            var queryText = Condition.bindJoinedQueryText(combinedCondText, paramIndex, selectAlias, joinPaths);
+            return new CosmosSqlQuerySpec(queryText, params);
+        }
+
         // Save the original join condition for potential later use (e.g., in nested queries).
-        condition.saveOriginJoinCondition(combinedCondText);
+        condition.saveOriginJoinCondition(combinedCondText, selectAlias);
 
         // Generate the final query text using the parent condition's utility method,
-        var queryText = condition.toJoinQueryText(arrayField, combinedCondText, paramIndex);
+        var queryText = condition.toJoinQueryText(arrayField, combinedCondText, paramIndex, selectAlias);
         return new CosmosSqlQuerySpec(queryText, params);
     }
 

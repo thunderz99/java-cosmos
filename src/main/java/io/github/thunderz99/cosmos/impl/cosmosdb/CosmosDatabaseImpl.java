@@ -795,7 +795,9 @@ public class CosmosDatabaseImpl implements CosmosDatabase {
             var condList = condText.getValue();
             var joinPart = condText.getKey();
             var aliasName = "s" + count++;
-            var condStr = condList.stream().map(item -> item.replace(getFormattedKey(joinPart), "s")).collect(Collectors.joining(" AND "));
+            var elementReference = JoinUtil.cosmosJoinReferencePattern(getFormattedKey(joinPart));
+            var condStr = condList.stream().map(item -> elementReference.matcher(item).replaceAll("s"))
+                    .collect(Collectors.joining(" AND "));
 
             keyMap.put(aliasName, condText.getKey().split("\\."));
             queryText.append(String.format(", ARRAY(SELECT VALUE s FROM s IN %s WHERE %s) %s", getFormattedKey(condText.getKey()), condStr, aliasName));

@@ -3,8 +3,10 @@ package io.github.thunderz99.cosmos.condition;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
+import io.github.thunderz99.cosmos.dto.CosmosSqlParameter;
 import io.github.thunderz99.cosmos.dto.CosmosSqlQuerySpec;
 
 /**
@@ -45,31 +47,24 @@ public class OrExpressions implements Expression {
 
     @Override
     public CosmosSqlQuerySpec toQuerySpec(AtomicInteger paramIndex, String selectAlias) {
+        return toQuerySpec(paramIndex, selectAlias, UnaryOperator.identity());
+    }
 
-        var ret = new CosmosSqlQuerySpec();
-
+    /** Formats each OR branch independently before combining them. */
+    CosmosSqlQuerySpec toQuerySpec(AtomicInteger paramIndex, String selectAlias, UnaryOperator<String> formatPredicate) {
         if (simpleExps == null || simpleExps.isEmpty()) {
-            return ret;
+            return new CosmosSqlQuerySpec();
         }
 
-        var indexForQuery = paramIndex;
-        var indexForParam = new AtomicInteger(paramIndex.get());
+        var params = new ArrayList<CosmosSqlParameter>();
+        var predicates = new ArrayList<String>();
+        for (var expression : simpleExps) {
+            var spec = expression.toQuerySpec(paramIndex, selectAlias);
+            params.addAll(spec.getParameters());
+            predicates.add(formatPredicate.apply(spec.getQueryText()));
+        }
 
-        var queryText = simpleExps.stream().map(exp -> exp.toQuerySpec(indexForQuery, selectAlias).getQueryText())
-                .collect(Collectors.joining(" OR", " (", " )"));
-
-        var params = simpleExps.stream().map(exp -> exp.toQuerySpec(indexForParam, selectAlias).getParameters())
-                .reduce(new ArrayList<>(), (sum, elm) -> {
-                    sum.addAll(elm);
-                    return sum;
-                });
-        ;
-
-        ret.setQueryText(queryText);
-        ret.setParameters(params);
-
-        return ret;
-
+        return new CosmosSqlQuerySpec(" (" + String.join(" OR", predicates) + " )", params);
     }
 
 }

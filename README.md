@@ -23,7 +23,7 @@ java-cosmos is a client for Azure CosmosDB 's SQL API (also called documentdb fo
 <dependency>
   <groupId>com.github.thunderz99</groupId>
     <artifactId>java-cosmos</artifactId>
-<version>0.8.42</version>
+<version>0.8.43</version>
 </dependency>
 ```
 
@@ -378,6 +378,56 @@ Using this iterator can reduce memory consumption compared to the normal find me
     .conditionAfterAggregate(Condition.filter("facetCount >",1)) // filter after aggregation
     ;
 ```
+
+#### Filtering Cosmos DB aggregate results
+
+Use `conditionAfterAggregate` with `groupBy` to filter the grouped results.
+Write filter keys as output field names; the query builder uses `c` for the
+source documents and `agg` for the outer results. This scope is preserved in
+list filters, shorthand `OR`, and nested `$AND`, `$OR`, and `$NOT` conditions.
+
+```java
+var aggregate = Aggregate.function("COUNT(1) AS counts")
+        .groupBy("id")
+        .conditionAfterAggregate(Condition.filter("id", List.of("UNIT001", "UNIT002"))
+                .sort("id", "DESC").offset(1).limit(1));
+
+var result = db.aggregate("Collection1", aggregate, Condition.filter());
+```
+
+The generated query binds the ID list as `@param000_id`:
+
+```sql
+SELECT * FROM (
+    SELECT COUNT(1) AS counts, c["id"] FROM c GROUP BY c["id"]
+) agg
+WHERE (ARRAY_CONTAINS(@param000_id, agg["id"]))
+ORDER BY agg["id"] DESC OFFSET 1 LIMIT 1
+```
+
+For grouped IDs `UNIT001`, `UNIT002`, and `UNIT003`, each occurring once, this
+returns `UNIT001` with `counts = 1`. Put sorting and pagination on the outer
+condition to apply them after grouping.
+
+Nested conditions use the same output fields, for example:
+
+```java
+var after = Condition.filter(SubConditionType.AND, List.of(
+        Condition.filter("id", List.of("UNIT001", "UNIT002")),
+        Condition.filter(SubConditionType.OR, List.of(
+                Condition.filter("counts >", 1),
+                Condition.filter("id", "UNIT001")))));
+aggregate.conditionAfterAggregate(after);
+```
+
+All generated field references in this outer predicate use `agg`. An empty
+membership list still generates `1=0`; an explicit `=` or `!=` with a list
+compares the entire array. For `ARRAY_CONTAINS_ANY` / `ARRAY_CONTAINS_ALL` on
+an array present in the grouped output, the array source uses `agg` and the
+element uses `x`. Conditions using `.join(...)`, including `$ELEM_MATCH`, also
+read the grouped array through `agg` and use a local alias for its elements.
+Raw SQL and `$EXPRESSION` strings are used as written, so supply their aliases
+explicitly.
 
 #### Filtering PostgreSQL aggregate results
 

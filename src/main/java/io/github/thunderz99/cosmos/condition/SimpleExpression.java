@@ -98,7 +98,7 @@ public class SimpleExpression implements Expression {
                     ret.setQueryText(" (1=0)");
 				} else {
 					// use ARRAY_CONTAINS by default to minimize the sql length
-					ret.setQueryText(buildArrayContains(this.key, paramName, coll, params));
+					ret.setQueryText(buildArrayContains(this.key, paramName, coll, params, selectAlias));
 				}
 			}
 
@@ -175,14 +175,20 @@ public class SimpleExpression implements Expression {
     }
 
     /**
-     * A helper function to generate c.foo ARRAY_CONTAINS (...) queryText
-     * <p>
-     * INPUT: "parentId", "@parentId", ["id001", "id002", "id005"], params OUTPUT:
-     * "(ARRAY_CONTAINS("@parentId", c["parentId"]))", and add
-     * paramsValue into params
+     * Builds a membership predicate, binding the list as a single parameter.
+     * The field must use the caller's scope: {@code c} before aggregation and
+     * {@code agg} in the outer query after grouping.
+     *
+     * @param key         field path to compare
+     * @param paramName   name of the bound list parameter
+     * @param paramValue  allowed field values
+     * @param params      parameters to append to
+     * @param selectAlias alias of the query containing this predicate
+     * @return parameterized {@code ARRAY_CONTAINS} predicate
      */
-    static String buildArrayContains(String key, String paramName, Collection<?> paramValue, List<CosmosSqlParameter> params) {
-        var ret = String.format(" (ARRAY_CONTAINS(%s, %s))", paramName, Condition.getFormattedKey(key));
+    static String buildArrayContains(String key, String paramName, Collection<?> paramValue,
+                                    List<CosmosSqlParameter> params, String selectAlias) {
+        var ret = String.format(" (ARRAY_CONTAINS(%s, %s))", paramName, Condition.getFormattedKey(key, selectAlias));
         params.add(Condition.createSqlParameter(paramName, paramValue));
         return ret;
     }

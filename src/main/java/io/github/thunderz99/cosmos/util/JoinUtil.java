@@ -4,13 +4,19 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import io.github.thunderz99.cosmos.condition.Condition;
 
 /**
- * util class that help to generate query bson involving JOIN for mongodb
+ * Utilities for generating JOIN predicates and projections.
  */
 public class JoinUtil {
+
+    /** Matches element references without replacing the array source of an existing Cosmos DB subquery. */
+    public static Pattern cosmosJoinReferencePattern(String arraySource) {
+        return Pattern.compile("(?<! IN )" + Pattern.quote(arraySource));
+    }
 
     /**
      * Extract the filters used in join, so that we can get the only matching elements in sub array.
