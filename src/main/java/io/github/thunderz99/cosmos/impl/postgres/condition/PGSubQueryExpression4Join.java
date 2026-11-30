@@ -9,7 +9,6 @@ import io.github.thunderz99.cosmos.dto.CosmosSqlQuerySpec;
 import io.github.thunderz99.cosmos.impl.postgres.dto.QueryContext;
 import io.github.thunderz99.cosmos.impl.postgres.util.PGKeyUtil;
 import io.github.thunderz99.cosmos.impl.postgres.util.PGSelectUtil;
-import io.github.thunderz99.cosmos.impl.postgres.util.TableUtil;
 import io.github.thunderz99.cosmos.util.Checker;
 import io.github.thunderz99.cosmos.util.JsonUtil;
 import io.github.thunderz99.cosmos.util.ParamUtil;
@@ -118,8 +117,8 @@ public class PGSubQueryExpression4Join implements Expression {
         // e.g. "rooms"
         var remainedJoinKey = StringUtils.removeStart(this.joinKey, baseKey + ".");
 
-        // e.g. data->"floors"
-        var formattedBaseKey = PGKeyUtil.getFormattedKey4JsonWithAlias(baseKey, TableUtil.DATA);
+        // After GROUP BY the array is a projected column, outside the scope of data.
+        var formattedBaseKey = PGKeyUtil.getFormattedKey4JsonWithAlias(baseKey, selectAlias);
         var ret = new CosmosSqlQuerySpec();
 
         {

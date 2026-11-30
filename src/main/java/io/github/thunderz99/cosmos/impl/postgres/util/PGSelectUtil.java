@@ -76,13 +76,12 @@ public class PGSelectUtil {
 
             // for join and returnAllSubArray == false
             // see docs/postgres-find-with-join.md for details
+            var selectPart = generateSelectToFilteringSubArray(queryContext.filterQueryInfos4Join, params, cond.negative);
 
             if (CollectionUtils.isEmpty(cond.fields)) {
-                var selectPart = generateSelectToFilteringSubArray(queryContext.filterQueryInfos4Join, params);
                 return new SelectClause(selectPart, "");
             } else {
                 // with fields
-                var selectPart = generateSelectToFilteringSubArray(queryContext.filterQueryInfos4Join, params);
                 var projectionPart = generateSelectByFields(cond.fields);
 
                 /**
@@ -143,9 +142,11 @@ public class PGSelectUtil {
      *
      *
      * @param subQueryMap
+     * @param negated whether the document predicate is negated at the top level
      * @return
      */
-    static String generateSelectToFilteringSubArray(Map<String, List<FilterQueryInfo4Join>> subQueryMap, List<CosmosSqlParameter> params) {
+    static String generateSelectToFilteringSubArray(Map<String, List<FilterQueryInfo4Join>> subQueryMap,
+                                                    List<CosmosSqlParameter> params, boolean negated) {
 
         var selectPart = TableUtil.DATA;
 
@@ -230,8 +231,9 @@ public class PGSelectUtil {
             var formattedBaseKey = PGKeyUtil.getFormattedKey4JsonWithAlias(baseKey, TableUtil.DATA);
             filterClause = filterClause.formatted(alias4Select, formattedBaseKey, alias4Select, whereSubQueries);
 
-
-            selectPart = String.format(jsonbSetClause, selectPart, pathLiteral, filterClause, formattedBaseKey);
+            // A negated find can select documents with zero matching elements. Return an empty projection for those arrays.
+            var emptyProjection = negated ? "'[]'::jsonb" : formattedBaseKey;
+            selectPart = String.format(jsonbSetClause, selectPart, pathLiteral, filterClause, emptyProjection);
         }
 
         return "id, %s AS %s".formatted(selectPart, TableUtil.DATA);

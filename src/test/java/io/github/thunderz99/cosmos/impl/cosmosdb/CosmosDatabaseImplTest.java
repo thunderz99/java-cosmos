@@ -1770,6 +1770,53 @@ class CosmosDatabaseImplTest {
     }
 
     @Test
+    void aggregate_should_filter_grouped_ids_with_lists_and_nested_conditions() throws Exception {
+        var partition = "AggregateOuterFilter";
+        for (var id : List.of("UNIT001", "UNIT002", "UNIT003")) {
+            db.create(coll, Map.of("id", id), partition);
+        }
+
+        var selectedIds = List.of("UNIT001", "UNIT002");
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("id");
+        var page = Condition.filter("id", selectedIds).sort("id", "DESC").offset(1).limit(1);
+        var result = db.aggregate(coll, aggregate.conditionAfterAggregate(page), partition).toMap();
+        assertThat(result).containsExactly(Map.of("id", "UNIT001", "counts", 1));
+
+        var nested = Condition.filter(AND, List.of(
+                Condition.filter("id", selectedIds),
+                Condition.filter(OR, List.of(Condition.filter("id", "UNIT001"),
+                        Condition.filter("id", "UNIT003")))));
+        var nestedResult = db.aggregate(coll, aggregate.conditionAfterAggregate(nested), partition).toMap();
+        assertThat(nestedResult).containsExactly(Map.of("id", "UNIT001", "counts", 1));
+    }
+
+    @Test
+    void aggregate_should_filter_joined_arrays_in_grouped_results() throws Exception {
+        var partition = "AggregateOuterJoin";
+        var javaTags = List.of(Map.of("name", "Java"));
+        db.create(coll, Map.of("id", "UNIT001", "tags", javaTags), partition);
+        db.create(coll, Map.of("id", "UNIT002", "tags", List.of(Map.of("name", "Python"))), partition);
+        db.create(coll, Map.of("id", "UNIT003", "tags", List.of()), partition);
+        db.create(coll, Map.of("id", "UNIT004", "tags", List.of()), partition);
+
+        var matchingNames = List.of("Java");
+        var nestedJoin = Condition.filter(AND, List.of(Condition.filter(OR, List.of(
+                        Condition.filter("tags.name", matchingNames), Condition.filter("counts >", 1)))))
+                .join(Set.of("tags"));
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("tags");
+
+        var nestedResult = db.aggregate(coll, aggregate.conditionAfterAggregate(nestedJoin), partition).toMap();
+        assertThat(nestedResult).containsExactlyInAnyOrder(
+                Map.of("tags", javaTags, "counts", 1), Map.of("tags", List.of(), "counts", 2));
+
+        var elemMatch = Condition.filter(AND, List.of(
+                        Condition.filter(SubConditionType.ELEM_MATCH, Map.of("tags.name", matchingNames))))
+                .join(Set.of("tags"));
+        var elemMatchResult = db.aggregate(coll, aggregate.conditionAfterAggregate(elemMatch), partition).toMap();
+        assertThat(elemMatchResult).containsExactly(Map.of("tags", javaTags, "counts", 1));
+    }
+
+    @Test
     public void aggregate_should_work_with_condition_afterwards() throws Exception {
 
         // test aggregate with afterwards filter

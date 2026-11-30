@@ -29,6 +29,7 @@ import io.github.thunderz99.cosmos.util.JsonUtil;
 import io.github.thunderz99.cosmos.v4.PatchOperations;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.assertj.core.data.Percentage;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
@@ -38,9 +39,12 @@ import org.slf4j.LoggerFactory;
 
 import static io.github.thunderz99.cosmos.condition.SubConditionType.AND;
 import static io.github.thunderz99.cosmos.condition.SubConditionType.OR;
+import static io.github.thunderz99.cosmos.condition.SubQueryExpression.ARRAY_CONTAINS_ALL;
+import static io.github.thunderz99.cosmos.condition.SubQueryExpression.ARRAY_CONTAINS_ANY;
 import static io.github.thunderz99.cosmos.impl.mongo.MongoDatabaseImpl.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.assertj.core.api.InstanceOfAssertFactories.LIST;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 class MongoDatabaseImplTest {
 
@@ -1914,6 +1918,83 @@ class MongoDatabaseImplTest {
     }
 
     @Test
+    void aggregate_array_membership_should_join_the_parent_of_a_nested_array() throws Exception {
+        var partition = "GroupedArrayMembership";
+        seedArrayMembershipDocuments(partition);
+
+        var matchingRooms = List.of(new Document("no", List.of(2, 3)));
+        var splitRooms = List.of(new Document("no", List.of(2)), new Document("no", List.of(3)));
+        assertAll(
+                () -> assertThat(aggregateWithNestedArrayMembership(partition, ARRAY_CONTAINS_ANY))
+                        .containsExactlyInAnyOrder(Map.of("rooms", matchingRooms, "counts", 2),
+                                Map.of("rooms", splitRooms, "counts", 1)),
+                () -> assertThat(aggregateWithNestedArrayMembership(partition, ARRAY_CONTAINS_ALL))
+                        .containsExactly(Map.of("rooms", matchingRooms, "counts", 2)));
+    }
+
+    private static List<Map<String, Object>> aggregateWithNestedArrayMembership(String partition, String operator)
+            throws Exception {
+        var membership = Condition.filter("rooms.no " + operator, List.of(2, 3));
+        var after = Condition.filter(AND, List.of(membership)).join(Set.of("rooms"));
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("rooms").conditionAfterAggregate(after);
+        return db.aggregate(host, aggregate, partition).toMap();
+    }
+
+    @Test
+    void negated_elem_match_and_array_membership_should_bind_each_array() throws Exception {
+        var partition = "NegatedElemMatchMembership";
+        seedArrayMembershipDocuments(partition);
+
+        var elemMatch = Map.of("tags.name", "Java");
+        var any = Condition.filter(SubConditionType.ELEM_MATCH, elemMatch,
+                "rooms.no ARRAY_CONTAINS_ANY", List.of(2, 3)).join(Set.of("tags", "rooms")).not();
+        var all = Condition.filter(SubConditionType.ELEM_MATCH, elemMatch,
+                "rooms.no ARRAY_CONTAINS_ALL", List.of(2, 3)).join(Set.of("tags", "rooms")).not();
+        assertAll(
+                () -> assertNegatedArrayMembershipInAllQueryScopes(partition, any, "tag-only", "rooms-only"),
+                () -> assertNegatedArrayMembershipInAllQueryScopes(partition, all, "tag-only", "rooms-only", "split"));
+    }
+
+    @Test
+    void nested_negation_should_count_array_membership_on_a_separate_join_path() throws Exception {
+        var partition = "NestedNegatedMembership";
+        seedArrayMembershipDocuments(partition);
+
+        var condition = Condition.filter(SubConditionType.NOT, List.of(Condition.filter("tags.name", "Java"),
+                        Condition.filter("rooms.no ARRAY_CONTAINS_ANY", List.of(2, 3))))
+                .join(Set.of("tags", "rooms"));
+
+        assertNegatedArrayMembershipInAllQueryScopes(partition, condition, "tag-only", "rooms-only");
+    }
+
+    /** Exercises the same document predicate in find and on both sides of GROUP BY. */
+    private static void assertNegatedArrayMembershipInAllQueryScopes(String partition, Condition condition,
+                                                                     String... expectedIds) {
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("id", "tags", "rooms");
+        assertAll(
+                () -> assertThat(db.find(host, condition, partition).toMap()).as("find")
+                        .extracting(row -> row.get("id")).containsExactlyInAnyOrder((Object[]) expectedIds),
+                () -> assertThat(db.aggregate(host, aggregate, condition, partition).toMap()).as("before GROUP BY")
+                        .extracting(row -> row.get("id")).containsExactlyInAnyOrder((Object[]) expectedIds),
+                () -> assertThat(db.aggregate(host, aggregate.conditionAfterAggregate(condition), partition).toMap())
+                        .as("after GROUP BY").extracting(row -> row.get("id"))
+                        .containsExactlyInAnyOrder((Object[]) expectedIds));
+    }
+
+    /** Includes rooms that satisfy ALL in one element and rooms that split the values across elements. */
+    private static void seedArrayMembershipDocuments(String partition) throws Exception {
+        var javaTags = List.of(Map.of("name", "Java"));
+        var matchingRooms = List.of(Map.of("no", List.of(2, 3)));
+        db.create(host, Map.of("id", "both", "tags", javaTags, "rooms", matchingRooms), partition);
+        db.create(host, Map.of("id", "tag-only", "tags", javaTags,
+                "rooms", List.of(Map.of("no", List.of(8)))), partition);
+        db.create(host, Map.of("id", "rooms-only", "tags", List.of(Map.of("name", "Python")),
+                "rooms", matchingRooms), partition);
+        db.create(host, Map.of("id", "split", "tags", javaTags,
+                "rooms", List.of(Map.of("no", List.of(2)), Map.of("no", List.of(3)))), partition);
+    }
+
+    @Test
     public void aggregate_should_work_with_condition_afterwards() throws Exception {
 
         // test aggregate with afterwards filter
@@ -2560,6 +2641,19 @@ class MongoDatabaseImplTest {
         }finally {
             db.delete(host, id3, "Families");
         }
+    }
+
+    @Test
+    void find_should_return_the_projected_array_for_a_negated_elem_match() throws Exception {
+        var partition = "NegatedElemMatchProjection";
+        db.create(host, Map.of("id", "java", "tags", List.of(Map.of("name", "Java"))), partition);
+        db.create(host, Map.of("id", "python", "tags", List.of(Map.of("name", "Python"))), partition);
+
+        var condition = Condition.filter(SubConditionType.ELEM_MATCH, Map.of("tags.name", "Java"))
+                .join(Set.of("tags")).not().returnAllSubArray(false);
+
+        assertThat(db.find(host, condition, partition).toMap()).singleElement().satisfies(row ->
+                assertThat(row).containsEntry("id", "python").containsEntry("tags", List.of()));
     }
 
     @Test

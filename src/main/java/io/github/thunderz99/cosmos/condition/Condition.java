@@ -13,6 +13,7 @@ import io.github.thunderz99.cosmos.dto.CosmosSqlQuerySpec;
 import io.github.thunderz99.cosmos.util.Checker;
 import io.github.thunderz99.cosmos.util.FieldNameUtil;
 import io.github.thunderz99.cosmos.util.JsonUtil;
+import io.github.thunderz99.cosmos.util.JoinUtil;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -394,7 +395,8 @@ public class Condition {
 
                 var initialConditionIndexAgg = new AtomicInteger();
 
-                filterQueryAgg = condAfter.generateFilterQuery(queryText.toString(), params, initialConditionIndexAgg, initialParamIndex, "agg");
+                filterQueryAgg = condAfter.generateFilterQuery(queryText.toString(), params, initialConditionIndexAgg,
+                        initialParamIndex, "agg", Set.of(), true);
 
                 // special logic for aggregate with cross-partition=true and sort is empty
                 // We have to add a default sort to overcome a bug.
@@ -508,11 +510,21 @@ public class Condition {
      *
      * @param selectPart  queryText
      * @param params      params
-     * @param selectAlias "c.xxx"
+     * @param selectAlias source alias {@code c}, or {@code agg} for grouped results
      */
     FilterQuery generateFilterQuery(String selectPart, List<CosmosSqlParameter> params,
                                     AtomicInteger conditionIndex, AtomicInteger paramIndex, String selectAlias) {
+        return generateFilterQuery(selectPart, params, conditionIndex, paramIndex, selectAlias, Set.of(),
+                negative && requiresScopedNegativeJoins(Set.of(), new HashSet<>()));
+    }
 
+    /**
+     * @param inheritedJoinPaths array paths visible from enclosing conditions
+     * @param bindJoinedPredicates whether to bind JOIN paths in each predicate before combining them
+     */
+    private FilterQuery generateFilterQuery(String selectPart, List<CosmosSqlParameter> params,
+                                            AtomicInteger conditionIndex, AtomicInteger paramIndex, String selectAlias,
+                                            Set<String> inheritedJoinPaths, boolean bindJoinedPredicates) {
         // process raw sql
         if (this.rawQuerySpec != null) {
             conditionIndex.getAndIncrement();
@@ -525,6 +537,7 @@ public class Condition {
         // process filters
 
         var queryTexts = new ArrayList<String>();
+        var joinPaths = visibleJoinPaths(inheritedJoinPaths);
 
         // filter parts
         var connectPart = getConnectPart(conditionIndex);
@@ -541,25 +554,34 @@ public class Condition {
             if (entry.getKey().startsWith(SubConditionType.AND)) {
                 // sub query AND
                 var subQueries = extractSubQueries(entry.getValue());
-                subFilterQueryToAdd = generateFilterQuery4List(subQueries, "AND", params, conditionIndex, paramIndex);
+                subFilterQueryToAdd = generateFilterQuery4List(subQueries, "AND", params, conditionIndex,
+                        paramIndex, selectAlias, joinPaths, bindJoinedPredicates);
 
             } else if (entry.getKey().startsWith(SubConditionType.OR)) {
                 // sub query OR
                 var subQueries = extractSubQueries(entry.getValue());
-                subFilterQueryToAdd = generateFilterQuery4List(subQueries, "OR", params, conditionIndex, paramIndex);
+                subFilterQueryToAdd = generateFilterQuery4List(subQueries, "OR", params, conditionIndex,
+                        paramIndex, selectAlias, joinPaths, bindJoinedPredicates);
 
             } else if (entry.getKey().startsWith(SubConditionType.NOT)) {
                 // sub query NOT
                 var subQueries = extractSubQueries(entry.getValue());
                 if (CollectionUtils.isNotEmpty(subQueries)) {
                     var subQueryWithNot = Condition.filter(SubConditionType.AND, subQueries).not();
-                    // recursively generate the filterQuery with negative flag true
-                    var filterQueryWithNot = subQueryWithNot.generateFilterQuery("", params, conditionIndex, paramIndex, selectAlias);
+                    var bindBeforeNegation = subQueryWithNot.requiresScopedNegativeJoins(joinPaths, new HashSet<>());
+                    var filterQueryWithNot = subQueryWithNot.generateFilterQuery("", params, conditionIndex,
+                            paramIndex, selectAlias, bindBeforeNegation ? joinPaths : Set.of(),
+                            bindJoinedPredicates || bindBeforeNegation);
                     subFilterQueryToAdd = " " + removeConnectPart(filterQueryWithNot.queryText.toString());
 
-                    // process JOIN
-                    saveOriginJoinCondition(subFilterQueryToAdd);
-                    subFilterQueryToAdd = toJoinQueryText(subFilterQueryToAdd, subFilterQueryToAdd, paramIndex);
+                    if (!bindBeforeNegation) {
+                        // Preserve EXISTS(NOT(...)) for ordinary predicates on a single joined array.
+                        if (!bindJoinedPredicates) {
+                            saveOriginJoinCondition(subFilterQueryToAdd, selectAlias);
+                        }
+                        subFilterQueryToAdd = bindJoinedQueryText(subFilterQueryToAdd, paramIndex, selectAlias,
+                                bindJoinedPredicates ? joinPaths : join);
+                    }
                 }
             } else if (entry.getKey().startsWith(SubConditionType.EXPRESSION)) {
                 // support expression using combination of function and the basic operators
@@ -576,23 +598,36 @@ public class Condition {
             } else if (entry.getKey().startsWith(SubConditionType.ELEM_MATCH)) {
                 // support $ELEM_MATCH query
                 // e.g.: Condition.filter("$ELEM_MATCH", Map.of("children.grade >", 5, "children.gender =" "female")).join(Set.of("children"));
-                if (CollectionUtils.isNotEmpty(join)
+                var elemMatchJoinPaths = bindJoinedPredicates ? joinPaths : join;
+                if (CollectionUtils.isNotEmpty(elemMatchJoinPaths)
                         && entry.getValue() instanceof Map<?, ?> mapValue
                         && !mapValue.isEmpty()) {
                     var elemMatchExpression = new ElemMatchExpression((Map<String, Object>) entry.getValue(), this);
-                    var spec = elemMatchExpression.toQuerySpec(paramIndex, selectAlias);
+                    var spec = elemMatchExpression.toQuerySpec(paramIndex, selectAlias,
+                            bindJoinedPredicates ? elemMatchJoinPaths : null);
                     subFilterQueryToAdd = spec.getQueryText();
                     params.addAll(spec.getParameters());
                 }
             } else {
                 // normal "key = value" expression
                 var exp = parse(entry.getKey(), entry.getValue());
-                var expQuerySpec = exp.toQuerySpec(paramIndex, selectAlias);
-                subFilterQueryToAdd = expQuerySpec.getQueryText();
-
-                // process JOIN
-                saveOriginJoinCondition(subFilterQueryToAdd);
-                subFilterQueryToAdd = toJoinQueryText(entry.getKey(), subFilterQueryToAdd, paramIndex);
+                CosmosSqlQuerySpec expQuerySpec;
+                if (bindJoinedPredicates && !joinPaths.isEmpty() && exp instanceof OrExpressions orExpressions) {
+                    expQuerySpec = orExpressions.toQuerySpec(paramIndex, selectAlias,
+                            predicate -> bindJoinedQueryText(predicate, paramIndex, selectAlias, joinPaths));
+                    subFilterQueryToAdd = expQuerySpec.getQueryText();
+                } else {
+                    expQuerySpec = exp.toQuerySpec(paramIndex, selectAlias);
+                    subFilterQueryToAdd = expQuerySpec.getQueryText();
+                    if (!bindJoinedPredicates) {
+                        saveOriginJoinCondition(subFilterQueryToAdd, selectAlias);
+                        subFilterQueryToAdd = toJoinQueryText(entry.getKey(), subFilterQueryToAdd, paramIndex, selectAlias);
+                    } else {
+                        // A subquery over a nested array still needs its parent element bound.
+                        // The matcher leaves subqueries over the joined array itself intact.
+                        subFilterQueryToAdd = bindJoinedQueryText(subFilterQueryToAdd, paramIndex, selectAlias, joinPaths);
+                    }
+                }
                 params.addAll(expQuerySpec.getParameters());
             }
 
@@ -618,41 +653,135 @@ public class Condition {
 
 
     /**
-     * If the expression contains join part, translate it to join query
-     * e.g. "c.items ARRAY_CONTAINS c.items.name" -> " EXISTS( SELECT VALUE c FROM c IN c.items WHERE c.name = c.name)"
-     * @param key the field name
+     * Wraps a joined array predicate in an {@code EXISTS} subquery. The array
+     * belongs to the enclosing query and its elements use a local alias.
+     *
+     * @param key                 the field name or nested predicate text
      * @param subFilterQueryToAdd the current query text
-     * @param paramIndex the index of param
+     * @param paramIndex          the next parameter index, used for the element alias
+     * @param selectAlias         the enclosing source alias, such as {@code c} or {@code agg}
      * @return the translated query text
      */
-    String toJoinQueryText(String key, String subFilterQueryToAdd, AtomicInteger paramIndex) {
+    String toJoinQueryText(String key, String subFilterQueryToAdd, AtomicInteger paramIndex, String selectAlias) {
         for (String joinPart : this.join) {
-            if(key.contains(joinPart) ||subFilterQueryToAdd.contains(getFormattedKey(joinPart))){
-                var newAlias="j"+paramIndex;
-                var newParam=subFilterQueryToAdd.replace(getFormattedKey(joinPart),newAlias);
-                var mainPart=getFormattedKey(joinPart);
-                subFilterQueryToAdd=String.format(" EXISTS( SELECT VALUE %s FROM %s IN %s WHERE %s)",newAlias,newAlias,mainPart,newParam);
-                break;
+            var arraySource = getFormattedKey(joinPart, selectAlias);
+            if (key.contains(joinPart) || subFilterQueryToAdd.contains(arraySource)) {
+                var elementAlias = "j" + paramIndex;
+                var elementFilter = subFilterQueryToAdd.replace(arraySource, elementAlias);
+                return wrapJoinQueryText(arraySource, elementAlias, elementFilter);
             }
         }
 
         return subFilterQueryToAdd;
     }
 
-    /**
-     * Save the conditions of the join part to map.
-     * @param originJoinConditionText condition text
-     */
-    void saveOriginJoinCondition(String originJoinConditionText){
-        for (String joinPart : this.join) {
-            if(originJoinConditionText.contains(getFormattedKey(joinPart))){
-                var joinCondTextList= joinCondText.getOrDefault(joinPart,new ArrayList<>());
-                joinCondTextList.add(originJoinConditionText);
-                joinCondText.put(joinPart,joinCondTextList);
+    /** Wraps an unbound array predicate in an EXISTS without rewriting existing subquery sources. */
+    static String bindJoinedQueryText(String predicate, AtomicInteger paramIndex, String selectAlias,
+                                      Set<String> joinPaths) {
+        for (var joinPath : joinPaths) {
+            var arraySource = getFormattedKey(joinPath, selectAlias);
+            var references = JoinUtil.cosmosJoinReferencePattern(arraySource).matcher(predicate);
+            if (references.find()) {
+                var elementAlias = "j" + paramIndex;
+                return wrapJoinQueryText(arraySource, elementAlias, references.replaceAll(elementAlias));
+            }
+        }
+        return predicate;
+    }
 
+    private static String wrapJoinQueryText(String arraySource, String elementAlias, String elementFilter) {
+        return String.format(" EXISTS( SELECT VALUE %s FROM %s IN %s WHERE %s)",
+                elementAlias, elementAlias, arraySource, elementFilter);
+    }
+
+    /**
+     * Saves the original predicate for the joined array in the current query scope.
+     *
+     * @param originJoinConditionText condition text
+     * @param selectAlias             the enclosing source alias
+     */
+    void saveOriginJoinCondition(String originJoinConditionText, String selectAlias) {
+        for (String joinPart : this.join) {
+            var references = JoinUtil.cosmosJoinReferencePattern(getFormattedKey(joinPart, selectAlias));
+            if (references.matcher(originJoinConditionText).find()) {
+                joinCondText.computeIfAbsent(joinPart, ignored -> new ArrayList<>()).add(originJoinConditionText);
                 break;
             }
         }
+    }
+
+    /** Adds locally declared JOIN paths without mutating either condition. */
+    private Set<String> visibleJoinPaths(Set<String> inheritedJoinPaths) {
+        if (CollectionUtils.isEmpty(join)) {
+            return inheritedJoinPaths;
+        }
+        if (inheritedJoinPaths.isEmpty()) {
+            return join;
+        }
+        var visible = new LinkedHashSet<>(join);
+        visible.addAll(inheritedJoinPaths);
+        return visible;
+    }
+
+    /**
+     * ELEM_MATCH already quantifies over elements. Separate arrays also require their own EXISTS
+     * predicates before NOT is applied. Keep element-level NOT for the existing single-array case.
+     */
+    private boolean requiresScopedNegativeJoins(Set<String> inheritedJoinPaths, Set<String> referencedJoinPaths) {
+        if (rawQuerySpec != null) {
+            return false;
+        }
+        var visiblePaths = visibleJoinPaths(inheritedJoinPaths);
+        for (var entry : filter.entrySet()) {
+            var key = entry.getKey();
+            if (StringUtils.isEmpty(key) || key.startsWith(SubConditionType.EXPRESSION)) {
+                continue;
+            }
+            if (key.startsWith(SubConditionType.AND) || key.startsWith(SubConditionType.OR)
+                    || key.startsWith(SubConditionType.NOT)) {
+                for (var child : extractSubQueries(entry.getValue())) {
+                    if (child.requiresScopedNegativeJoins(visiblePaths, referencedJoinPaths)) {
+                        return true;
+                    }
+                }
+            } else if (key.startsWith(SubConditionType.ELEM_MATCH)) {
+                if (entry.getValue() instanceof Map<?, ?> fields
+                        && fields.keySet().stream().anyMatch(field -> field instanceof String name
+                                && visiblePaths.stream().anyMatch(path -> name.startsWith(path + ".")))) {
+                    return true;
+                }
+            } else if (!visiblePaths.isEmpty()) {
+                var expression = parse(key, entry.getValue());
+                if (expression instanceof SubQueryExpression subQuery
+                        && !(SubQueryExpression.ARRAY_CONTAINS_ALL.equals(subQuery.operator)
+                            && subQuery.value instanceof Collection<?> values && values.isEmpty())) {
+                    // Only a nested source needs a parent JOIN. An empty ALL has no array source.
+                    visiblePaths.stream().filter(path -> subQuery.joinKey.startsWith(path + "."))
+                            .findFirst().ifPresent(referencedJoinPaths::add);
+                }
+                var predicates = expression instanceof OrExpressions or ? or.simpleExps
+                        : expression instanceof SimpleExpression simple ? List.of(simple) : List.<SimpleExpression>of();
+                for (var predicate : predicates) {
+                    // Empty membership filters generate 1=0 and don't refer to an array in the SQL.
+                    if (predicate.value instanceof Collection<?> values && values.isEmpty()
+                            && !"=".equals(predicate.operator) && !"!=".equals(predicate.operator)) {
+                        continue;
+                    }
+                    visiblePaths.stream()
+                            .filter(path -> referencesJoinPath(predicate.key, path)
+                                    || (predicate.value instanceof FieldKey field && referencesJoinPath(field.keyName, path)))
+                            .findFirst().ifPresent(referencedJoinPaths::add);
+                }
+                if (referencedJoinPaths.size() > 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean referencesJoinPath(String field, String path) {
+        return field != null && (field.equals(path) || field.startsWith(path + "."));
     }
 
 	/**
@@ -713,24 +842,41 @@ public class Condition {
 
 
     /**
+     * Combines child predicates in the caller's query scope. Nested conditions
+     * do not introduce a new source alias, including inside {@code $NOT}.
+     *
      * @param conds          conditions
      * @param joiner         "AND", "OR"
      * @param params         sql params
      * @param conditionIndex increment index for conditions (for uniqueness of param names)
      * @param paramIndex     increment index for params (for uniqueness of param names)
+     * @param selectAlias    alias inherited by every nested condition
+     * @param joinPaths visible array paths
+     * @param bindJoinedPredicates whether to bind JOIN paths before combining predicates
      * @return query text
      */
-    String generateFilterQuery4List(List<Condition> conds, String joiner, List<CosmosSqlParameter> params, AtomicInteger conditionIndex, AtomicInteger paramIndex) {
+    String generateFilterQuery4List(List<Condition> conds, String joiner, List<CosmosSqlParameter> params,
+                                   AtomicInteger conditionIndex, AtomicInteger paramIndex, String selectAlias,
+                                   Set<String> joinPaths, boolean bindJoinedPredicates) {
         List<String> subTexts = new ArrayList<>();
         List<String> originSubTexts = new ArrayList<>();
 
         for (var subCond : conds) {
+            var bindBeforeNegation = subCond.negative && subCond.requiresScopedNegativeJoins(joinPaths, new HashSet<>());
             var subFilterQuery = subCond.generateFilterQuery("", params, conditionIndex,
-                    paramIndex, "c");
+                    paramIndex, selectAlias, subCond.negative && !bindBeforeNegation ? Set.of() : joinPaths,
+                    bindJoinedPredicates || bindBeforeNegation);
 
             var originSubText = removeConnectPart(subFilterQuery.queryText.toString());
-            subTexts.add(toJoinQueryText(originSubText, originSubText, paramIndex));
-            originSubTexts.add(originSubText);
+            if (!bindJoinedPredicates) {
+                originSubTexts.add(originSubText);
+            }
+            if (bindBeforeNegation || (bindJoinedPredicates && !subCond.negative)) {
+                subTexts.add(originSubText);
+            } else {
+                subTexts.add(bindJoinedQueryText(originSubText, paramIndex, selectAlias,
+                        bindJoinedPredicates ? joinPaths : join));
+            }
             params = subFilterQuery.params;
             conditionIndex = subFilterQuery.conditionIndex;
             paramIndex = subFilterQuery.paramIndex;
@@ -739,10 +885,11 @@ public class Condition {
         var subFilterQuery = subTexts.stream().filter(t -> StringUtils.isNotBlank(t))
                 .collect(Collectors.joining(" " + joiner + " ", " (", ")"));
 
-        var originSubFilterQuery = originSubTexts.stream().filter(t -> StringUtils.isNotBlank(t))
-                .collect(Collectors.joining(" " + joiner + " ", " (", ")"));
-
-        saveOriginJoinCondition(StringUtils.removeStart(originSubFilterQuery, " ()"));
+        if (!bindJoinedPredicates) {
+            var originSubFilterQuery = originSubTexts.stream().filter(t -> StringUtils.isNotBlank(t))
+                    .collect(Collectors.joining(" " + joiner + " ", " (", ")"));
+            saveOriginJoinCondition(StringUtils.removeStart(originSubFilterQuery, " ()"), selectAlias);
+        }
 
         // remove empty sub queries
         return StringUtils.removeStart(subFilterQuery, " ()");

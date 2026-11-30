@@ -1,6 +1,8 @@
 package io.github.thunderz99.cosmos.condition;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -644,6 +646,407 @@ class ConditionTest {
         }
 
 
+    }
+
+    @Test
+    void aggregate_list_filter_should_use_outer_alias_with_sort_and_pagination() {
+        var ids = List.of("UNIT001", "UNIT002");
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("id")
+                .conditionAfterAggregate(Condition.filter("id", ids)
+                        .sort("id", "DESC").offset(1).limit(1));
+        var spec = Condition.filter("_partition", "Users").toQuerySpecForAggregate(aggregate);
+
+        assertThat(spec.getQueryText()).isEqualTo(
+                "SELECT * FROM (SELECT COUNT(1) AS counts, c[\"id\"] FROM c"
+                        + " WHERE (c[\"_partition\"] = @param000__partition) GROUP BY c[\"id\"]) agg"
+                        + " WHERE (ARRAY_CONTAINS(@param001_id, agg[\"id\"]))"
+                        + " ORDER BY agg[\"id\"] DESC OFFSET 1 LIMIT 1");
+        assertThat(spec.getParameters()).containsExactly(
+                new CosmosSqlParameter("@param000__partition", "Users"),
+                new CosmosSqlParameter("@param001_id", ids));
+    }
+
+    @Test
+    void nested_conditions_should_preserve_ordinary_inner_and_outer_query_scopes() {
+        var ids = List.of("UNIT001", "UNIT002");
+        for (var operator : List.of(SubConditionType.AND, SubConditionType.OR, SubConditionType.NOT)) {
+            var condition = Condition.filter(operator, List.of(
+                    Condition.filter("id", ids), Condition.filter("id !=", "UNIT003")));
+            var joiner = SubConditionType.OR.equals(operator) ? " OR " : " AND ";
+            var predicate = "((ARRAY_CONTAINS(@param000_id, $alias[\"id\"]))" + joiner
+                    + "($alias[\"id\"] != @param001_id))";
+            if (SubConditionType.NOT.equals(operator)) {
+                predicate = "NOT( " + predicate + ")";
+            }
+
+            var ordinary = condition.toQuerySpec();
+            assertThat(ordinary.getQueryText()).as("ordinary %s", operator)
+                    .isEqualTo("SELECT * FROM c WHERE " + predicate.replace("$alias", "c")
+                            + " OFFSET 0 LIMIT 100");
+
+            var inner = condition.toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("id"));
+            assertThat(inner.getQueryText()).as("before aggregate %s", operator)
+                    .isEqualTo("SELECT COUNT(1) AS counts, c[\"id\"] FROM c WHERE "
+                            + predicate.replace("$alias", "c") + " GROUP BY c[\"id\"]");
+
+            var outer = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("id")
+                            .conditionAfterAggregate(condition));
+            assertThat(outer.getQueryText()).as("after aggregate %s", operator)
+                    .isEqualTo("SELECT * FROM (SELECT COUNT(1) AS counts, c[\"id\"] FROM c GROUP BY c[\"id\"]) agg"
+                            + " WHERE " + predicate.replace("$alias", "agg") + " OFFSET 0 LIMIT 100");
+            for (var spec : List.of(ordinary, inner, outer)) {
+                assertThat(spec.getParameters()).containsExactly(
+                        new CosmosSqlParameter("@param000_id", ids),
+                        new CosmosSqlParameter("@param001_id", "UNIT003"));
+            }
+        }
+    }
+
+    @Test
+    void aggregate_multilevel_conditions_should_preserve_aliases_and_parameter_indices() {
+        var ids = List.of("UNIT001", "UNIT002");
+        var outer = Condition.filter(SubConditionType.OR, List.of(
+                Condition.filter(SubConditionType.AND, List.of(
+                        Condition.filter("id", ids), Condition.filter("counts >", 1))),
+                Condition.filter(SubConditionType.NOT, List.of(Condition.filter("id", "UNIT003")))));
+        var spec = Condition.filter("id", "UNIT001").toQuerySpecForAggregate(
+                Aggregate.function("COUNT(1) AS counts").groupBy("id")
+                        .conditionAfterAggregate(outer));
+
+        assertThat(spec.getQueryText()).isEqualTo(
+                "SELECT * FROM (SELECT COUNT(1) AS counts, c[\"id\"] FROM c"
+                        + " WHERE (c[\"id\"] = @param000_id) GROUP BY c[\"id\"]) agg"
+                        + " WHERE (((ARRAY_CONTAINS(@param001_id, agg[\"id\"])) AND (agg[\"counts\"] > @param002_counts))"
+                        + " OR NOT( ((agg[\"id\"] = @param003_id)))) OFFSET 0 LIMIT 100");
+        assertThat(spec.getParameters()).containsExactly(
+                new CosmosSqlParameter("@param000_id", "UNIT001"),
+                new CosmosSqlParameter("@param001_id", ids),
+                new CosmosSqlParameter("@param002_counts", 1),
+                new CosmosSqlParameter("@param003_id", "UNIT003"));
+    }
+
+    @Test
+    void aggregate_shorthand_or_should_use_outer_alias_for_each_list_filter() {
+        var ids = List.of("UNIT001", "UNIT002");
+        var spec = Condition.filter().toQuerySpecForAggregate(
+                Aggregate.function("COUNT(1) AS counts").groupBy("id", "status")
+                        .conditionAfterAggregate(Condition.filter("id OR status", ids)));
+
+        assertThat(spec.getQueryText()).isEqualTo(
+                "SELECT * FROM (SELECT COUNT(1) AS counts, c[\"id\"], c[\"status\"] FROM c"
+                        + " GROUP BY c[\"id\"], c[\"status\"]) agg"
+                        + " WHERE ( (ARRAY_CONTAINS(@param000_id, agg[\"id\"])) OR (ARRAY_CONTAINS(@param001_status, agg[\"status\"])) )"
+                        + " OFFSET 0 LIMIT 100");
+        assertThat(spec.getParameters()).containsExactly(
+                new CosmosSqlParameter("@param000_id", ids),
+                new CosmosSqlParameter("@param001_status", ids));
+    }
+
+    @Test
+    void aggregate_array_subqueries_should_use_outer_alias_for_the_array_source() {
+        for (var operator : List.of("ARRAY_CONTAINS_ANY", "ARRAY_CONTAINS_ALL")) {
+            var values = List.of("Java", "Python");
+            var spec = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("tags")
+                            .conditionAfterAggregate(Condition.filter("tags " + operator, values)));
+            assertThat(spec.getQueryText()).as(operator)
+                    .startsWith("SELECT * FROM (SELECT COUNT(1) AS counts, c[\"tags\"] FROM c GROUP BY c[\"tags\"]) agg WHERE")
+                    .contains("FROM x IN agg[\"tags\"] WHERE")
+                    .doesNotContain("FROM x IN c[\"tags\"]")
+                    .endsWith(" OFFSET 0 LIMIT 100");
+            if ("ARRAY_CONTAINS_ANY".equals(operator)) {
+                assertThat(spec.getQueryText()).contains("ARRAY_CONTAINS(@param000_tags, x)");
+                assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_tags", values));
+            } else {
+                assertThat(spec.getQueryText()).contains("x = @param000_tags__0", "x = @param000_tags__1");
+                assertThat(spec.getParameters()).containsExactly(
+                        new CosmosSqlParameter("@param000_tags__0", "Java"),
+                        new CosmosSqlParameter("@param000_tags__1", "Python"));
+            }
+        }
+    }
+
+    @Test
+    void aggregate_nested_join_conditions_should_use_outer_and_element_aliases() {
+        var values = List.of("Java");
+        for (var operator : List.of(SubConditionType.AND, SubConditionType.OR, SubConditionType.NOT)) {
+            var condition = Condition.filter(operator, List.of(Condition.filter("tags.name", values)))
+                    .join(Set.of("tags"));
+            var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy("tags");
+
+            assertThat(condition.toQuerySpec().getQueryText()).as("ordinary %s", operator)
+                    .contains("FROM j1 IN c[\"tags\"]", "ARRAY_CONTAINS(@param000_tags__name, j1[\"name\"])");
+            assertThat(condition.toQuerySpecForAggregate(aggregate).getQueryText()).as("before aggregate %s", operator)
+                    .contains("FROM j1 IN c[\"tags\"]", "ARRAY_CONTAINS(@param000_tags__name, j1[\"name\"])");
+
+            var outer = Condition.filter().toQuerySpecForAggregate(aggregate.conditionAfterAggregate(condition));
+            assertThat(outer.getQueryText()).as("after aggregate %s", operator)
+                    .contains("FROM j1 IN agg[\"tags\"]", "ARRAY_CONTAINS(@param000_tags__name, j1[\"name\"])")
+                    .doesNotContain("FROM j1 IN c[\"tags\"]", "agg[\"tags\"][\"name\"]");
+            assertThat(outer.getParameters()).containsExactly(new CosmosSqlParameter("@param000_tags__name", values));
+        }
+    }
+
+    @Test
+    void aggregate_multilevel_join_should_keep_scalar_or_branch_outside_exists() {
+        var tags = List.of("Java");
+        var nested = Condition.filter(SubConditionType.OR, List.of(
+                Condition.filter("tags.name", tags), Condition.filter("counts >", 1)));
+        var after = Condition.filter(SubConditionType.AND, List.of(nested)).join(Set.of("tags"));
+        var spec = Condition.filter().toQuerySpecForAggregate(
+                Aggregate.function("COUNT(1) AS counts").groupBy("tags").conditionAfterAggregate(after));
+
+        assertThat(spec.getQueryText()).isEqualTo(
+                "SELECT * FROM (SELECT COUNT(1) AS counts, c[\"tags\"] FROM c GROUP BY c[\"tags\"]) agg"
+                        + " WHERE ((EXISTS( SELECT VALUE j1 FROM j1 IN agg[\"tags\"]"
+                        + " WHERE  (ARRAY_CONTAINS(@param000_tags__name, j1[\"name\"])))"
+                        + " OR (agg[\"counts\"] > @param001_counts))) OFFSET 0 LIMIT 100");
+        assertThat(spec.getParameters()).containsExactly(
+                new CosmosSqlParameter("@param000_tags__name", tags),
+                new CosmosSqlParameter("@param001_counts", 1));
+
+        assertThat(nested.join).isEmpty();
+        assertThat(after.toQuerySpec().getQueryText()).contains(
+                "FROM j2 IN c[\"tags\"] WHERE ((ARRAY_CONTAINS(@param000_tags__name, j2[\"name\"]))"
+                        + " OR (c[\"counts\"] > @param001_counts))");
+    }
+
+    @Test
+    void aggregate_nested_elem_match_should_join_inherited_array_once() {
+        var filters = new LinkedHashMap<String, Object>();
+        filters.put("tags.name", "Java");
+        filters.put("tags.active", true);
+        for (var localJoin : List.of(Set.<String>of(), Set.of("tags"))) {
+            var elemMatch = Condition.filter(SubConditionType.ELEM_MATCH, filters).join(localJoin);
+            var after = Condition.filter(SubConditionType.OR, List.of(
+                    elemMatch, Condition.filter("counts >", 1))).join(Set.of("tags"));
+            var spec = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("tags").conditionAfterAggregate(after));
+
+            assertThat(spec.getQueryText()).isEqualTo(
+                    "SELECT * FROM (SELECT COUNT(1) AS counts, c[\"tags\"] FROM c GROUP BY c[\"tags\"]) agg"
+                            + " WHERE (EXISTS( SELECT VALUE j2 FROM j2 IN agg[\"tags\"]"
+                            + " WHERE  (j2[\"name\"] = @param000_tags__name) AND  (j2[\"active\"] = @param001_tags__active))"
+                            + " OR (agg[\"counts\"] > @param002_counts)) OFFSET 0 LIMIT 100");
+            assertThat(spec.getParameters()).containsExactly(
+                    new CosmosSqlParameter("@param000_tags__name", "Java"),
+                    new CosmosSqlParameter("@param001_tags__active", true),
+                    new CosmosSqlParameter("@param002_counts", 1));
+        }
+    }
+
+    @Test
+    void aggregate_array_subquery_should_not_be_wrapped_in_another_join() {
+        for (var operator : List.of(SubConditionType.AND, SubConditionType.NOT)) {
+            var after = Condition.filter(operator, List.of(
+                    Condition.filter("tags ARRAY_CONTAINS_ANY name", List.of("Java"))))
+                    .join(Set.of("tags"));
+            var spec = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("tags").conditionAfterAggregate(after));
+
+            assertThat(spec.getQueryText()).as(operator)
+                    .contains("EXISTS(SELECT VALUE x FROM x IN agg[\"tags\"]"
+                            + " WHERE ARRAY_CONTAINS(@param000_tags__name, x[\"name\"]))")
+                    .doesNotContain("FROM j");
+            if (SubConditionType.NOT.equals(operator)) {
+                assertThat(spec.getQueryText()).contains("WHERE NOT(");
+            }
+        }
+    }
+
+    @Test
+    void aggregate_array_membership_should_join_the_parent_of_a_nested_array() {
+        var values = List.of(2, 3);
+        for (var operator : List.of(SubQueryExpression.ARRAY_CONTAINS_ANY, SubQueryExpression.ARRAY_CONTAINS_ALL)) {
+            var membership = Condition.filter("rooms.no " + operator, values);
+            var after = Condition.filter(SubConditionType.AND, List.of(membership)).join(Set.of("rooms"));
+            var spec = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("rooms").conditionAfterAggregate(after));
+
+            assertThat(spec.getQueryText()).as(operator)
+                    .contains("FROM j1 IN agg[\"rooms\"] WHERE", "FROM x IN j1[\"no\"] WHERE")
+                    .doesNotContain("FROM x IN agg[\"rooms\"][\"no\"]");
+            if (SubQueryExpression.ARRAY_CONTAINS_ANY.equals(operator)) {
+                assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_rooms__no", values));
+            } else {
+                assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_rooms__no__0", 2),
+                        new CosmosSqlParameter("@param000_rooms__no__1", 3));
+            }
+        }
+    }
+
+    @Test
+    void aggregate_shorthand_or_should_join_only_the_array_branch() {
+        var after = Condition.filter("tags.rank OR tagsCount >", 1).join(Set.of("tags"));
+        var spec = Condition.filter().toQuerySpecForAggregate(
+                Aggregate.function("COUNT(1) AS tagsCount").groupBy("tags").conditionAfterAggregate(after));
+
+        assertThat(spec.getQueryText()).isEqualTo(
+                "SELECT * FROM (SELECT COUNT(1) AS tagsCount, c[\"tags\"] FROM c GROUP BY c[\"tags\"]) agg"
+                        + " WHERE ( EXISTS( SELECT VALUE j1 FROM j1 IN agg[\"tags\"]"
+                        + " WHERE  (j1[\"rank\"] > @param000_tags__rank))"
+                        + " OR (agg[\"tagsCount\"] > @param001_tagsCount) ) OFFSET 0 LIMIT 100");
+        assertThat(spec.getParameters()).containsExactly(
+                new CosmosSqlParameter("@param000_tags__rank", 1),
+                new CosmosSqlParameter("@param001_tagsCount", 1));
+    }
+
+    @Test
+    void aggregate_nested_not_should_keep_negation_inside_the_array_join() {
+        var arrayFilter = Condition.filter("tags.name", "Java");
+        var negatedGroup = Condition.filter(SubConditionType.NOT, List.of(arrayFilter));
+        var negatedFilter = Condition.filter("tags.name", "Java").not();
+        for (var negative : List.of(negatedGroup, negatedFilter)) {
+            var after = Condition.filter(SubConditionType.AND, List.of(negative)).join(Set.of("tags"));
+            var spec = Condition.filter().toQuerySpecForAggregate(
+                    Aggregate.function("COUNT(1) AS counts").groupBy("tags").conditionAfterAggregate(after));
+
+            assertThat(spec.getQueryText()).containsPattern(
+                    "EXISTS\\( SELECT VALUE j1 FROM j1 IN agg\\[\"tags\"\\] WHERE +NOT\\(.*j1\\[\"name\"\\]");
+            assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_tags__name", "Java"));
+        }
+    }
+
+    @Test
+    void negated_elem_match_should_bind_the_inherited_join_before_negation() {
+        var filters = new LinkedHashMap<String, Object>();
+        filters.put("tags.name", "Java");
+        filters.put("tags.active", true);
+        for (var negated : List.of(
+                Condition.filter(SubConditionType.NOT, List.of(Condition.filter(SubConditionType.ELEM_MATCH, filters))),
+                Condition.filter(SubConditionType.ELEM_MATCH, filters).not())) {
+            var condition = Condition.filter(SubConditionType.AND, List.of(
+                    Condition.filter(SubConditionType.OR, List.of(negated, Condition.filter("id", "fallback")))))
+                    .join(Set.of("tags")).returnAllSubArray(false);
+
+            assertNegatedJoinInAllQueryScopes(condition,
+                    "NOT\\(.*EXISTS\\( SELECT VALUE j2 FROM j2 IN \\$alias\\[\"tags\"\\]"
+                            + " WHERE +\\(j2\\[\"name\"\\] = @param000_tags__name\\) AND +"
+                            + "\\(j2\\[\"active\"\\] = @param001_tags__active\\)\\)\\)+ OR "
+                            + "\\(\\$alias\\[\"id\"\\] = @param002_id\\)",
+                    List.of(new CosmosSqlParameter("@param000_tags__name", "Java"),
+                            new CosmosSqlParameter("@param001_tags__active", true),
+                            new CosmosSqlParameter("@param002_id", "fallback")), "tags", "id");
+            assertThat(condition.joinCondText).isEmpty();
+        }
+    }
+
+    @Test
+    void negated_predicates_should_bind_each_join_before_combining_them() {
+        var operands = List.of(Condition.filter("tags.name", "Java"),
+                Condition.filter("categories.name", "Backend"));
+        var paths = new LinkedHashSet<>(List.of("tags", "categories"));
+        for (var joiner : List.of(SubConditionType.AND, SubConditionType.OR)) {
+            var group = Condition.filter(joiner, operands);
+            for (var negated : List.of(Condition.filter(SubConditionType.NOT, List.of(group)), group.copy().not())) {
+                var condition = Condition.filter(SubConditionType.AND, List.of(negated))
+                        .join(paths).returnAllSubArray(false);
+                assertNegatedJoinInAllQueryScopes(condition,
+                        "NOT\\(.*EXISTS\\( SELECT VALUE j1 FROM j1 IN \\$alias\\[\"tags\"\\]"
+                                + " WHERE +\\(j1\\[\"name\"\\] = @param000_tags__name\\)\\) "
+                                + joiner.substring(1) + " EXISTS\\( SELECT VALUE j2 FROM j2 IN \\$alias\\[\"categories\"\\]"
+                                + " WHERE +\\(j2\\[\"name\"\\] = @param001_categories__name\\)\\)",
+                        List.of(new CosmosSqlParameter("@param000_tags__name", "Java"),
+                                new CosmosSqlParameter("@param001_categories__name", "Backend")), "tags", "categories");
+                assertThat(condition.joinCondText).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void negated_elem_match_and_array_membership_should_bind_each_array() {
+        var values = List.of(2, 3);
+        for (var operator : List.of(SubQueryExpression.ARRAY_CONTAINS_ANY, SubQueryExpression.ARRAY_CONTAINS_ALL)) {
+            var condition = Condition.filter(SubConditionType.ELEM_MATCH, Map.of("tags.name", "Java"),
+                    "rooms.no " + operator, values).join(Set.of("tags", "rooms")).not();
+            var parameters = new ArrayList<>(List.of(new CosmosSqlParameter("@param000_tags__name", "Java")));
+            if (SubQueryExpression.ARRAY_CONTAINS_ANY.equals(operator)) {
+                parameters.add(new CosmosSqlParameter("@param001_rooms__no", values));
+            } else {
+                parameters.add(new CosmosSqlParameter("@param001_rooms__no__0", 2));
+                parameters.add(new CosmosSqlParameter("@param001_rooms__no__1", 3));
+            }
+
+            assertNegatedJoinInAllQueryScopes(condition,
+                    "NOT\\(.*FROM j1 IN \\$alias\\[\"tags\"\\].* AND EXISTS\\( SELECT VALUE j2 FROM j2 IN "
+                            + "\\$alias\\[\"rooms\"\\] WHERE .*FROM x IN j2\\[\"no\"\\]",
+                    parameters, "tags", "rooms");
+        }
+    }
+
+    @Test
+    void nested_negation_should_count_array_membership_on_a_separate_join_path() {
+        var values = List.of(2, 3);
+        var condition = Condition.filter(SubConditionType.NOT, List.of(Condition.filter("tags.name", "Java"),
+                        Condition.filter("rooms.no ARRAY_CONTAINS_ANY", values)))
+                .join(Set.of("tags", "rooms"));
+
+        assertNegatedJoinInAllQueryScopes(condition,
+                "NOT\\(.*FROM j1 IN \\$alias\\[\"tags\"\\].* AND EXISTS\\( SELECT VALUE j2 FROM j2 IN "
+                        + "\\$alias\\[\"rooms\"\\] WHERE .*FROM x IN j2\\[\"no\"\\]",
+                List.of(new CosmosSqlParameter("@param000_tags__name", "Java"),
+                        new CosmosSqlParameter("@param001_rooms__no", values)), "tags", "rooms");
+    }
+
+    @Test
+    void single_join_negation_should_keep_element_semantics_with_an_unused_join() {
+        var tag = Condition.filter("tags.name", "Java");
+        for (var operands : List.of(List.of(tag), List.of(tag, Condition.filter("categories.name", List.of())),
+                List.of(tag, Condition.filter("categories.codes ARRAY_CONTAINS_ALL", List.of())))) {
+            var condition = Condition.filter(SubConditionType.NOT, operands)
+                    .join(new LinkedHashSet<>(List.of("categories", "tags"))).returnAllSubArray(false);
+            assertNegatedJoinInAllQueryScopes(condition,
+                    "EXISTS\\( SELECT VALUE j[12] FROM j[12] IN \\$alias\\[\"tags\"\\]"
+                            + " WHERE +NOT\\(.*j[12]\\[\"name\"\\] = @param000_tags__name",
+                    List.of(new CosmosSqlParameter("@param000_tags__name", "Java")), "tags", "categories");
+            assertThat(condition.joinCondText).containsOnlyKeys("tags");
+            assertThat(condition.joinCondText.get("tags")).allSatisfy(
+                    predicate -> assertThat(predicate).contains("NOT(", "c[\"tags\"][\"name\"]"));
+        }
+    }
+
+    /** Verifies the same predicate in a find query and on both sides of GROUP BY. */
+    private static void assertNegatedJoinInAllQueryScopes(Condition condition, String predicatePattern,
+                                                          List<CosmosSqlParameter> params, String... groupBy) {
+        var aggregate = Aggregate.function("COUNT(1) AS counts").groupBy(groupBy);
+        var ordinary = condition.toQuerySpec();
+        var before = condition.toQuerySpecForAggregate(aggregate);
+        var after = Condition.filter().toQuerySpecForAggregate(aggregate.conditionAfterAggregate(condition));
+        assertThat(ordinary.getQueryText()).containsPattern(predicatePattern.replace("\\$alias", "c"));
+        assertThat(before.getQueryText()).containsPattern(predicatePattern.replace("\\$alias", "c"));
+        assertThat(after.getQueryText()).containsPattern(predicatePattern.replace("\\$alias", "agg"));
+        for (var spec : List.of(ordinary, before, after)) {
+            assertThat(spec.getParameters()).containsExactlyElementsOf(params);
+            assertThat(spec.getQueryText()).doesNotContainPattern(" IN j\\d+(?=\\s|\\))");
+        }
+    }
+
+    @Test
+    void aggregate_elem_match_should_use_outer_and_element_aliases() {
+        var values = List.of("Java", "Python");
+        var after = Condition.filter(SubConditionType.ELEM_MATCH, Map.of("tags.name", values))
+                .join(Set.of("tags"));
+        var spec = Condition.filter().toQuerySpecForAggregate(
+                Aggregate.function("COUNT(1) AS counts").groupBy("tags").conditionAfterAggregate(after));
+
+        assertThat(spec.getQueryText())
+                .contains("FROM j1 IN agg[\"tags\"]", "ARRAY_CONTAINS(@param000_tags__name, j1[\"name\"])")
+                .doesNotContain("FROM j1 IN c[\"tags\"]", "agg[\"tags\"][\"name\"]");
+        assertThat(spec.getParameters()).containsExactly(new CosmosSqlParameter("@param000_tags__name", values));
+    }
+
+    @Test
+    void aggregate_empty_list_filter_should_remain_false_without_parameters() {
+        var spec = Condition.filter().toQuerySpecForAggregate(
+                Aggregate.function("COUNT(1) AS counts").groupBy("id")
+                        .conditionAfterAggregate(Condition.filter("id", List.of())));
+
+        assertThat(spec.getQueryText()).isEqualTo(
+                "SELECT * FROM (SELECT COUNT(1) AS counts, c[\"id\"] FROM c GROUP BY c[\"id\"]) agg"
+                        + " WHERE (1=0) OFFSET 0 LIMIT 100");
+        assertThat(spec.getParameters()).isEmpty();
     }
 
     @Test

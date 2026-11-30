@@ -67,9 +67,9 @@ public class SubQueryExpression implements Expression {
 
         var queryText = "";
         if (ARRAY_CONTAINS_ALL.equals(this.operator)) {
-            queryText = buildArrayContainsAll(this.joinKey, this.filterKey, paramName, paramValue, params);
+            queryText = buildArrayContainsAll(this.joinKey, this.filterKey, paramName, paramValue, params, selectAlias);
         } else {
-            queryText = buildArrayContainsAny(this.joinKey, this.filterKey, paramName, paramValue, params);
+            queryText = buildArrayContainsAny(this.joinKey, this.filterKey, paramName, paramValue, params, selectAlias);
         }
 
         ret.setQueryText(queryText);
@@ -99,8 +99,11 @@ public class SubQueryExpression implements Expression {
      *
      *  and add paramsValue into params
      * </pre>
+     *
+     * @param selectAlias alias containing the array; the element alias stays {@code x}
      */
-    static String buildArrayContainsAny(String joinKey, String filterKey, String paramName, Object paramValue, List<CosmosSqlParameter> params) {
+    static String buildArrayContainsAny(String joinKey, String filterKey, String paramName, Object paramValue,
+                                       List<CosmosSqlParameter> params, String selectAlias) {
 
         Checker.checkNotBlank(joinKey, "joinKey");
         Checker.checkNotNull(filterKey, "filterKey");
@@ -111,11 +114,11 @@ public class SubQueryExpression implements Expression {
         if (paramValue instanceof Collection<?>) {
             //collection
             return String.format(" (EXISTS(SELECT VALUE x FROM x IN %s WHERE ARRAY_CONTAINS(%s, %s)))",
-                    Condition.getFormattedKey(joinKey), paramName, Condition.getFormattedKey(filterKey, "x"));
+                    Condition.getFormattedKey(joinKey, selectAlias), paramName, Condition.getFormattedKey(filterKey, "x"));
 
         } else {
             //scalar
-            return String.format(" (%s)", buildSimpleSubQuery(joinKey, filterKey, paramName));
+            return String.format(" (%s)", buildSimpleSubQuery(joinKey, filterKey, paramName, selectAlias));
         }
     }
 
@@ -134,8 +137,11 @@ public class SubQueryExpression implements Expression {
      *
      *  and add paramsValue into params
      * </pre>
+     *
+     * @param selectAlias alias containing the array; the element alias stays {@code x}
      */
-    static String buildArrayContainsAll(String joinKey, String filterKey, String paramName, Object paramValue, List<CosmosSqlParameter> params) {
+    static String buildArrayContainsAll(String joinKey, String filterKey, String paramName, Object paramValue,
+                                       List<CosmosSqlParameter> params, String selectAlias) {
 
         Checker.checkNotBlank(joinKey, "joinKey");
         Checker.checkNotNull(filterKey, "filterKey");
@@ -154,7 +160,7 @@ public class SubQueryExpression implements Expression {
             for (var value : paramCollection) {
                 var subParamName = String.format("%s__%d", paramName, index);
                 params.add(Condition.createSqlParameter(subParamName, value));
-                subQueries.add(buildSimpleSubQuery(joinKey, filterKey, subParamName));
+                subQueries.add(buildSimpleSubQuery(joinKey, filterKey, subParamName, selectAlias));
                 index++;
             }
 
@@ -164,14 +170,23 @@ public class SubQueryExpression implements Expression {
 		} else {
 			//scalar
 			params.add(Condition.createSqlParameter(paramName, paramValue));
-			return String.format( " (%s)", buildSimpleSubQuery(joinKey, filterKey, paramName));
+			return String.format( " (%s)", buildSimpleSubQuery(joinKey, filterKey, paramName, selectAlias));
 		}
 	}
 
-	static String buildSimpleSubQuery(String joinKey, String filterKey, String paramName) {
-		return String.format("EXISTS(SELECT VALUE x FROM x IN %s WHERE %s = %s)",
-				Condition.getFormattedKey(joinKey), Condition.getFormattedKey(filterKey, "x"), paramName);
-	}
+    /**
+     * Builds an element comparison without losing the array's enclosing alias.
+     *
+     * @param joinKey     array field path in the enclosing query
+     * @param filterKey   field path within an element, or empty for primitive elements
+     * @param paramName   bound comparison parameter
+     * @param selectAlias alias containing the array, such as {@code c} or {@code agg}
+     * @return an {@code EXISTS} subquery with a local element alias {@code x}
+     */
+    static String buildSimpleSubQuery(String joinKey, String filterKey, String paramName, String selectAlias) {
+        return String.format("EXISTS(SELECT VALUE x FROM x IN %s WHERE %s = %s)",
+                Condition.getFormattedKey(joinKey, selectAlias), Condition.getFormattedKey(filterKey, "x"), paramName);
+    }
 
 
 }
