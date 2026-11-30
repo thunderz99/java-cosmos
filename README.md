@@ -474,6 +474,19 @@ array, and null filters keep their existing behavior. Cross-type scalar
 conversion follows PostgreSQL's rules and can produce different results from
 Cosmos DB.
 
+Use `Condition.key(...)` to compare two projected fields. When one field is
+SQL `text` and the other is `jsonb`, PostgreSQL compares the text with the
+unquoted JSON string in either operand order. If the JSONB value is a number,
+boolean, array, object, JSON null, or SQL `NULL`, the comparison yields SQL
+`UNKNOWN`, so that predicate alone does not select the group. A SQL `NULL`
+text operand also yields `UNKNOWN`.
+
+```java
+var matchingNames = Aggregate.function("COUNT(1) AS counts")
+        .groupBy("name", "memberId")
+        .conditionAfterAggregate(Condition.filter("name =", Condition.key("memberId")));
+```
+
 ### Multi-bucket conditional aggregates
 
 Use `aggregateMultiBucket` when one record may match more than one independent

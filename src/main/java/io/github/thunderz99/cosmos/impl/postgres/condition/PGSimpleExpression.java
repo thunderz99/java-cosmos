@@ -37,6 +37,8 @@ public class PGSimpleExpression implements Expression {
 	public OperatorType type = OperatorType.BINARY_OPERATOR;
 
     private final boolean jsonbAggregateOutput;
+    private final Set<String> jsonbAggregateAliases;
+    private final Set<String> textAggregateAliases;
 
 	/**
 	 * Default is empty, which means the default operator based on filter's key and value
@@ -79,9 +81,19 @@ public class PGSimpleExpression implements Expression {
      * Create a predicate with the actual JSONB aliases from the aggregate projection.
      */
     public PGSimpleExpression(String key, Object value, String operator, Set<String> jsonbAggregateAliases) {
+        this(key, value, operator, jsonbAggregateAliases, Set.of());
+    }
+
+    /**
+     * Create a predicate with the known SQL text and JSONB aliases from the aggregate projection.
+     */
+    public PGSimpleExpression(String key, Object value, String operator, Set<String> jsonbAggregateAliases,
+                              Set<String> textAggregateAliases) {
         this.key = key;
         this.value = value;
         this.operator = operator;
+        this.jsonbAggregateAliases = jsonbAggregateAliases;
+        this.textAggregateAliases = textAggregateAliases;
         this.jsonbAggregateOutput = key != null && jsonbAggregateAliases.contains(StringUtils.unwrap(key, '"'));
         if(!StringUtils.isEmpty(operator)){
             this.type = binaryOperatorPattern.asPredicate().test(operator) ? OperatorType.BINARY_OPERATOR
@@ -157,7 +169,15 @@ public class PGSimpleExpression implements Expression {
             // other types
             var formattedKey = PGKeyUtil.getFormattedKeyWithAlias(this.key, selectAlias, paramValue);
             if (this.type == OperatorType.BINARY_OPERATOR) { // operators, e.g. =, !=, <, >, LIKE
-                if (jsonbAggregateOutput) {
+                if (paramValue instanceof FieldKey field) {
+                    var leftAlias = StringUtils.unwrap(this.key, '"');
+                    var rightAlias = StringUtils.unwrap(field.keyName, '"');
+                    if (jsonbAggregateOutput && textAggregateAliases.contains(rightAlias)) {
+                        formattedKey = PGKeyUtil.getJsonbStringForComparison(formattedKey);
+                    } else if (textAggregateAliases.contains(leftAlias) && jsonbAggregateAliases.contains(rightAlias)) {
+                        valueString = PGKeyUtil.getJsonbStringForComparison(valueString);
+                    }
+                } else if (jsonbAggregateOutput) {
                     formattedKey = PGKeyUtil.formatJsonbScalarForComparison(formattedKey, paramValue);
                 }
                 //use c["key"] for cosmosdb reserved words

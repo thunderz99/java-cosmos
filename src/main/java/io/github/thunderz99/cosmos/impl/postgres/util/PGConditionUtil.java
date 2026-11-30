@@ -13,7 +13,6 @@ import io.github.thunderz99.cosmos.impl.postgres.dto.QueryContext;
 import io.github.thunderz99.cosmos.util.AggregateUtil;
 import io.github.thunderz99.cosmos.util.Checker;
 import io.github.thunderz99.cosmos.util.FieldNameUtil;
-import io.github.thunderz99.cosmos.util.JsonUtil;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.Strings;
@@ -180,6 +179,7 @@ public class PGConditionUtil {
 
                 var afterContext = QueryContext.create().afterAggregation(true);
                 afterContext.jsonbAggregateAliases = projection.jsonbAliases();
+                afterContext.textAggregateAliases = projection.textAliases();
                 filterQueryAgg = PGConditionUtil.generateFilterQuery(condAfter, queryText.toString(), params, initialConditionIndexAgg, initialParamIndex,
                         afterContext);
 
@@ -208,13 +208,14 @@ public class PGConditionUtil {
     }
 
     /**
-     * SQL and output names of the aggregate SELECT. JSONB aliases belong to this projection only.
+     * SQL, group aliases and known JSONB and text output columns of the aggregate SELECT.
      */
-    record AggregateProjection(String sql, Map<String, String> groupAliases, Set<String> jsonbAliases) {
+    record AggregateProjection(String sql, Map<String, String> groupAliases, Set<String> jsonbAliases,
+                               Set<String> textAliases) {
     }
 
     /**
-     * Generate the aggregate projection and capture the output names of grouped fields.
+     * Generate the aggregate projection and capture the output names and types used by the outer filter.
      */
     static AggregateProjection generateAggregateSelect(Aggregate aggregate, QueryContext queryContext) {
 
@@ -227,6 +228,7 @@ public class PGConditionUtil {
 
         var groupAliases = new HashMap<String, String>();
         var jsonbAliases = new HashSet<String>();
+        var textAliases = new HashSet<String>();
 
         // set to hold the dotFieldName format of group by fields
         var dotFieldNameGroupBy = aggregate.groupBy.stream()
@@ -281,11 +283,14 @@ public class PGConditionUtil {
                         groupAliases.putIfAbsent(dotFieldName, alias);
                         if (PGKeyUtil.isJsonbAggregateKey(dotFieldName)) {
                             jsonbAliases.add(alias);
+                        } else {
+                            textAliases.add(alias);
                         }
                     } else {
                         // just a simple query without aggregate function
                         // data->'address'->>'state'
                         formattedKey = PGKeyUtil.getFormattedKey(dotFieldName);
+                        textAliases.add(alias);
                     }
 
                 } else if(StringUtils.containsIgnoreCase(function, "array_length(")) {
@@ -296,10 +301,14 @@ public class PGConditionUtil {
                     // (data->'room'->>'area')::numeric
                     // or (data->>'timeSeries')::text
 
-                    // because MIN/MAX can be used to both numeric and text, so we have to do a query to determine the type first.
+                    // Resolve the operand type before choosing the SQL expression for MIN/MAX.
 
                     Object typeObject = getTypeObjectOfField(queryContext, dotFieldName);
                     formattedKey = PGKeyUtil.getFormattedKeyWithAlias(dotFieldName, TableUtil.DATA, typeObject);
+                    // MIN and MAX return the same type as their argument.
+                    if (typeObject instanceof String) {
+                        textAliases.add(alias);
+                    }
 
                 } else if(StringUtils.startsWithIgnoreCase(function, "COUNT(")){
                     // COUNT will not need calculation in numeric, just use data->>'key'
@@ -363,6 +372,8 @@ public class PGConditionUtil {
                 groupAliases.put(groupBy, simpleName);
                 if (PGKeyUtil.isJsonbAggregateKey(groupBy)) {
                     jsonbAliases.add(simpleName);
+                } else {
+                    textAliases.add(simpleName);
                 }
             }
 
@@ -372,16 +383,21 @@ public class PGConditionUtil {
             throw new IllegalArgumentException("aggregate and function cannot both be empty");
         }
 
-        return new AggregateProjection(String.join(", ", select), groupAliases, jsonbAliases);
+        return new AggregateProjection(String.join(", ", select), groupAliases, jsonbAliases, textAliases);
     }
 
     /**
-     * determine the type of field, and return 0 or "" to represent the type(0 for numeric, "" for text)
-     * @param queryContext
-     * @param dotFieldName data.room.area or data.timeSeries
-     * @return objectType (0 for numeric, "" for text)
+     * Resolve the field type for MIN/MAX, sampling the document only for JSONB fields.
+     *
+     * @param queryContext database context used for sampling
+     * @param dotFieldName field path such as {@code id} or {@code room.area}
+     * @return {@code 0} for numeric or {@code ""} for text
      */
     static Object getTypeObjectOfField(QueryContext queryContext, String dotFieldName) {
+        // The physical id column is declared TEXT, so its type is known even without rows to sample.
+        if (TableUtil.ID.equals(dotFieldName)) {
+            return "";
+        }
 
         var schemaName = queryContext.schemaName;
         var tableName = queryContext.tableName;
@@ -697,9 +713,8 @@ public class PGConditionUtil {
             // Sub conditions can define their own join, especially for $ELEM_MATCH.
             // Inherit parent joins without overwriting the child-local joins.
             return childCond.copy().join(mergeJoins(parentCond, childCond));
-        } else if (value instanceof Map<?, ?>) {
-            // single condition in the form of map
-            return new Condition(JsonUtil.toMap(value)).join(mergeJoins(parentCond, null));
+        } else if (value instanceof Map<?, ?> map) {
+            return Condition.fromSubConditionMap(map).join(mergeJoins(parentCond, null));
         } else if (value instanceof Collection<?>) {
             throw new IllegalArgumentException("Cannot convert input to a single condition. Ensure the input is a single value(not a collection)." + value);
         }
@@ -820,10 +835,12 @@ public class PGConditionUtil {
      */
     static Expression parseExpression4SimpleMatcher(String key, String parsedKey, Object value, String operator, Set<String> join, QueryContext queryContext) {
         if (key.contains(" OR ")) {
-            return new PGOrExpressions(parsedKey, value, operator, queryContext.jsonbAggregateAliases);
+            return new PGOrExpressions(parsedKey, value, operator, queryContext.jsonbAggregateAliases,
+                    queryContext.textAggregateAliases);
         } else {
             if (CollectionUtils.isEmpty(join)) {
-                return new PGSimpleExpression(parsedKey, value, operator, queryContext.jsonbAggregateAliases);
+                return new PGSimpleExpression(parsedKey, value, operator, queryContext.jsonbAggregateAliases,
+                        queryContext.textAggregateAliases);
             } else {
                 return new PGSimpleExpression4Join(parsedKey, value, operator, join, queryContext);
             }

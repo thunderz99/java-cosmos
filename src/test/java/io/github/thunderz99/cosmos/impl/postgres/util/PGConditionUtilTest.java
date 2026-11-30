@@ -1378,6 +1378,84 @@ class PGConditionUtilTest {
     }
 
     @Test
+    void aggregate_after_filter_should_compare_text_and_jsonb_string_aliases_in_both_directions() {
+        var after = Condition.filter(SubConditionType.OR, List.of(
+                Condition.filter("displayName =", Condition.key("\"name\"")),
+                Condition.filter("name >=", Condition.key("displayName")),
+                Condition.filter("id OR displayName !=", Condition.key("name"))));
+        var aggregate = Aggregate.function("c.name AS displayName, c.memberId AS name, COUNT(*) AS counts")
+                .groupBy("id", "name", "memberId")
+                .conditionAfterAggregate(after);
+
+        var query = PGConditionUtil.toQuerySpec4Aggregate(coll, Condition.filter(), aggregate, partition,
+                QueryContext.create());
+
+        var jsonbString = "(CASE WHEN jsonb_typeof(\"name\") = 'string' THEN \"name\" #>> '{}' END)";
+        assertThat(query.queryText).contains(
+                "data->>'name' AS \"displayName\"", "data->'memberId' AS \"name\"",
+                "(\"displayName\" = " + jsonbString + ")",
+                "(" + jsonbString + " >= \"displayName\")",
+                "(\"id\" != " + jsonbString + ") OR (\"displayName\" != " + jsonbString + ")");
+    }
+
+    @Test
+    void aggregate_after_filter_should_compare_projected_fields_alongside_an_array_join() {
+        var after = Condition.filter("tags.code =", "keep",
+                "name =", Condition.key("memberId"), "memberId =", Condition.key("name"))
+                .join(Set.of("tags"));
+        var aggregate = Aggregate.function("COUNT(*) AS counts")
+                .groupBy("name", "memberId", "tags")
+                .conditionAfterAggregate(after);
+
+        var query = PGConditionUtil.toQuerySpec4Aggregate(coll, Condition.filter(), aggregate, partition,
+                QueryContext.create());
+
+        var memberIdText = "(CASE WHEN jsonb_typeof(\"memberId\") = 'string' THEN \"memberId\" #>> '{}' END)";
+        assertThat(query.queryText).contains(
+                "FROM jsonb_array_elements(\"tags\") AS j0",
+                "(j0->>'code' = @param000_code)",
+                "(\"name\" = " + memberIdText + ")",
+                "(" + memberIdText + " = \"name\")");
+    }
+
+    @Test
+    void aggregate_after_filter_should_compare_id_extrema_without_type_sampling() {
+        var aggregate = Aggregate.function("MIN(c.id) AS minId, MAX(c.id) AS maxId")
+                .groupBy("memberId")
+                .conditionAfterAggregate(Condition.filter(
+                        "minId =", Condition.key("memberId"), "memberId =", Condition.key("maxId")));
+
+        // The context has no database, so generating the query must not sample the id column.
+        var query = PGConditionUtil.toQuerySpec4Aggregate(coll, Condition.filter(), aggregate, partition,
+                QueryContext.create());
+
+        var memberIdText = "(CASE WHEN jsonb_typeof(\"memberId\") = 'string' THEN \"memberId\" #>> '{}' END)";
+        assertThat(query.queryText).contains(
+                "MIN(id) AS \"minId\"", "MAX(id) AS \"maxId\"",
+                "(\"minId\" = " + memberIdText + ")", "(" + memberIdText + " = \"maxId\")");
+    }
+
+    @Test
+    void aggregate_after_filter_should_keep_same_type_and_non_text_field_comparisons() {
+        var after = Condition.filter("name =", Condition.key("id"),
+                "memberId =", Condition.key("otherId"),
+                "counts >=", Condition.key("namedCounts"),
+                "memberId >", Condition.key("counts"),
+                "counts <", Condition.key("otherId"));
+        var aggregate = Aggregate.function("COUNT(*) AS counts, COUNT(c.name) AS namedCounts")
+                .groupBy("name", "id", "memberId", "otherId")
+                .conditionAfterAggregate(after);
+
+        var query = PGConditionUtil.toQuerySpec4Aggregate(coll, Condition.filter(), aggregate, partition,
+                QueryContext.create());
+
+        assertThat(query.queryText).contains("(\"name\" = \"id\")", "(\"memberId\" = \"otherId\")",
+                        "(\"counts\" >= \"namedCounts\")", "(\"memberId\" > \"counts\")",
+                        "(\"counts\" < \"otherId\")")
+                .doesNotContain("jsonb_typeof", "#>>");
+    }
+
+    @Test
     void shorthand_or_should_apply_the_explicit_operator_to_each_field() {
         var query = PGConditionUtil.toQuerySpec(coll, Condition.filter("sheetContentId OR name >=", "B"), partition);
 
