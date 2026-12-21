@@ -3047,6 +3047,33 @@ class MongoDatabaseImplTest {
     }
 
     @Test
+    void pagingWithAnExplicitIdShouldReturnEachTiedRecordOnce() throws Exception {
+        var partition = "HistoryPaging";
+        var collection = ((MongoImpl) cosmos).getClient().getDatabase(host).getCollection(partition);
+        var ids = IntStream.range(0, 1001).mapToObj(i -> "h%04d".formatted(i)).toList();
+        var rows = new ArrayList<Document>();
+        // Write directly to keep _ts identical across page boundaries.
+        for (int i = ids.size() - 1; i >= 0; i--) {
+            rows.add(new Document("_id", ids.get(i)).append("id", ids.get(i))
+                    .append("memberId", i % 2 == 0 ? "m1" : "m2")
+                    .append("beginDate", "2026-01-01").append("_ts", 1767225600.123));
+        }
+        collection.insertMany(rows);
+
+        for (var size : List.of(501, 1001)) {
+            var condition = Condition.filter("memberId", List.of("m1", "m2"), "id <=", ids.get(size - 1))
+                    .sort("beginDate", "ASC", "_ts", "ASC", "id", "ASC")
+                    .limit(500);
+            var actual = new ArrayList<String>();
+            for (int offset = 0; offset < size; offset += condition.limit) {
+                var page = db.find(host, condition.copy().offset(offset), partition).toMap();
+                page.forEach(row -> actual.add((String) row.get("id")));
+            }
+            assertThat(actual).containsExactlyElementsOf(ids.subList(0, size));
+        }
+    }
+
+    @Test
     void sort_with_createAt_should_work() throws Exception {
         var partition = "UserSorts";
         int size = 2;

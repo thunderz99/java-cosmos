@@ -23,7 +23,7 @@ java-cosmos is a client for Azure CosmosDB 's SQL API (also called documentdb fo
 <dependency>
   <groupId>com.github.thunderz99</groupId>
     <artifactId>java-cosmos</artifactId>
-<version>0.8.43</version>
+<version>0.8.44</version>
 </dependency>
 ```
 
@@ -333,6 +333,31 @@ Return value is `CosmosBulkResult`:
     var users = db.find("Collection1", cond).toList(User.class);
 ```
 
+### Sorting by multiple fields
+
+Pass field and direction pairs to `sort`. For offset pagination on a fixed result set,
+use a unique final field to break ties between rows with the same date and timestamp.
+
+```java
+var condition = Condition.filter("memberId", memberIds)
+        .sort("beginDate", "ASC", "_ts", "ASC", "id", "ASC")
+        .offset(0).limit(500);
+var page = db.find("Collection1", condition, "History");
+```
+
+MongoDB and PostgreSQL use all three fields in this example. Regular Cosmos DB queries
+use only `beginDate` by default, so ties on that field have no explicit tie-breaker.
+If the container has a matching composite index, enable all fields for that query.
+
+```java
+var indexedQuery = condition.copy().allowCosmosDbMultiSort(true);
+var indexedPage = db.find("Collection1", indexedQuery, "History");
+```
+
+**Upgrading from 0.8.43** — Review existing Cosmos DB queries that rely on multiple
+sort fields. To retain their previous ordering, set `allowCosmosDbMultiSort(true)`
+on each such query. The setting defaults to `false` and does not affect aggregate
+queries or raw SQL.
 
 
 ### Iterate find results (findToIterator)
