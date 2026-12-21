@@ -54,6 +54,9 @@ public class Condition {
     public boolean returnAllSubArray = true;
     public List<String> sort = List.of();
 
+    /** Whether regular Cosmos DB queries use all sort fields instead of just the first. */
+    public boolean allowCosmosDbMultiSort = false;
+
     public Set<String> fields = new LinkedHashSet<>();
 
     public int offset = 0;
@@ -145,16 +148,14 @@ public class Condition {
         return cond;
     }
 
-	/**
-	 * set Orders in the following way. Overwrite previous orders.
-	 *
-	 * {@code
-	 * Condition.filter().order("lastName", "ASC");
-	 * }
-	 *
-	 * @param sorts sort strings
-	 * @return condition
-	 */
+    /**
+     * Replaces the sort order, e.g. {@code sort("lastName", "ASC", "id", "ASC")}.
+     * Regular Cosmos DB queries use only the first pair by default.
+     *
+     * @param sorts alternating field names and directions (ASC or DESC)
+     * @return this condition
+     * @see #allowCosmosDbMultiSort(boolean)
+     */
 	public Condition sort(String... sorts) {
 
 		if (sorts == null || sorts.length == 0) {
@@ -174,6 +175,18 @@ public class Condition {
 
 		return this;
 	}
+
+    /**
+     * Enables multi-field ordering for regular Cosmos DB queries with a matching composite index.
+     * This setting has no effect on aggregates, raw SQL, MongoDB or PostgreSQL.
+     *
+     * @param allowCosmosDbMultiSort true to use all sort fields, false to use only the first (default)
+     * @return this condition
+     */
+    public Condition allowCosmosDbMultiSort(boolean allowCosmosDbMultiSort) {
+        this.allowCosmosDbMultiSort = allowCosmosDbMultiSort;
+        return this;
+    }
 
 	/**
 	 * Set select fields. Default is "*". Overwrites previous fields
@@ -300,10 +313,9 @@ public class Condition {
         // sort
         if (!CollectionUtils.isEmpty(sort) && sort.size() > 1) {
             var sortMap = new LinkedHashMap<String, String>();
-            for (int i = 0; i < sort.size(); i++) {
-                if (i % 2 == 0) {
-                    sortMap.put(sort.get(i), sort.get(i + 1));
-                }
+            int sortSize = allowCosmosDbMultiSort ? sort.size() : 2;
+            for (int i = 0; i < sortSize; i += 2) {
+                sortMap.put(sort.get(i), sort.get(i + 1));
             }
             var sorts = sortMap.entrySet().stream()
                     .map(entry -> String.format(" %s %s", getFormattedKey(entry.getKey()), entry.getValue().toUpperCase()))
@@ -1181,6 +1193,7 @@ public class Condition {
         cond.offset = this.offset;
         cond.limit = this.limit;
         cond.sort = new ArrayList<>(this.sort);
+        cond.allowCosmosDbMultiSort = this.allowCosmosDbMultiSort;
         cond.fields = new LinkedHashSet<>(this.fields);
         cond.crossPartition = this.crossPartition;
         cond.negative = this.negative;
